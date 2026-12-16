@@ -36,6 +36,15 @@ object NativeCore {
     /** Sample rate of a 16-bit WAV, or 0 if it can't be read. */
     @JvmStatic external fun wavSampleRate(wav: ByteArray): Int
 
-    /** WAV voice as interleaved stereo, only in the chosen ear. Null if unreadable. */
-    @JvmStatic external fun wavToStereo(wav: ByteArray, channel: Int): ShortArray?
+    /**
+     * WAV voice leveled and scaled by [gain] (1.0 = normal, soft-limited), as
+     * interleaved stereo only in the chosen ear. Null if unreadable.
+     */
+    @JvmStatic external fun wavToStereo(wav: ByteArray, channel: Int, gain: Float): ShortArray?
+
+    /** 0 = normal, 1 = high (default), 2 = max. */
+    @JvmStatic external fun vadSetSensitivity(level: Int)
+
+    /** EQ band levels 0..1. stride/offset pick a channel from interleaved audio. */
+    @JvmStatic external fun spectrumBands(samples: ShortArray, sampleRate: Int, stride: Int, offset: Int, bands: Int): FloatArray
 }

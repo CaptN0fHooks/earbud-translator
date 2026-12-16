@@ -60,6 +60,40 @@ pub fn rms_level(samples: &[i16]) -> f32 {
     ((sum / samples.len() as f64).sqrt() / i16::MAX as f64).min(1.0) as f32
 }
 
+/// Raise quiet speech so its peak is near full scale (gain capped at `max_gain`),
+/// helping Whisper with soft or distant voices.
+pub fn normalize(samples: &mut [f32], max_gain: f32) {
+    let peak = samples.iter().fold(0.0f32, |m, &s| m.max(s.abs()));
+    if peak <= 1e-6 {
+        return;
+    }
+    let gain = (0.9 / peak).min(max_gain);
+    if gain > 1.0 {
+        samples.iter_mut().for_each(|s| *s *= gain);
+    }
+}
+
+/// Apply `gain` to PCM16 with a soft limiter, so turning the volume up gets
+/// louder without harsh clipping. Speech is first brought to a consistent
+/// level (peak ≈ -1 dB) so every voice starts equally loud.
+pub fn loud_voice(mono: &[i16], gain: f32) -> Vec<i16> {
+    let peak = mono.iter().fold(0i32, |m, &s| m.max((s as i32).abs())) as f32 / 32768.0;
+    let base = if peak > 1e-4 { (0.89 / peak).min(6.0) } else { 1.0 };
+    let g = base * gain.clamp(0.0, 4.0);
+    mono.iter()
+        .map(|&s| {
+            let x = s as f32 / 32768.0 * g;
+            // Linear up to 0.8, then smoothly bend toward a ±0.98 ceiling.
+            let y = if x.abs() <= 0.8 {
+                x
+            } else {
+                x.signum() * (0.8 + 0.18 * ((x.abs() - 0.8) / 0.18).tanh())
+            };
+            (y * 32767.0) as i16
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,5 +143,37 @@ mod tests {
         assert_eq!(Ear::from_code(1), Ear::Right);
         assert_eq!(Ear::from_code(2), Ear::Both);
         assert_eq!(Ear::from_code(-5), Ear::Both);
+    }
+
+    #[test]
+    fn normalize_boosts_quiet_audio_with_cap() {
+        let mut v = vec![0.1, -0.05, 0.02];
+        normalize(&mut v, 20.0);
+        assert!((v[0] - 0.9).abs() < 1e-4);
+        let mut q = vec![0.001, -0.001];
+        normalize(&mut q, 8.0);
+        assert!((q[0] - 0.008).abs() < 1e-6, "gain must be capped");
+        let mut loud = vec![0.95];
+        normalize(&mut loud, 8.0);
+        assert_eq!(loud, vec![0.95], "never turns loud audio down");
+    }
+
+    #[test]
+    fn loud_voice_levels_and_limits() {
+        // Typical TTS level (peak ~ -10 dB). Very quiet input is boosted at most 6x on purpose,
+        // so near-silence isn't amplified into hiss.
+        let quiet: Vec<i16> = vec![10_000, -10_000, 5_000];
+        let out = loud_voice(&quiet, 1.0);
+        let peak = out.iter().map(|s| (*s as i32).abs()).max().unwrap();
+        assert!(peak > 26_000 && peak < 30_000, "normalized to about -1 dB, got {peak}");
+
+        let boosted = loud_voice(&quiet, 3.0);
+        assert!(boosted.iter().all(|&s| s > i16::MIN + 10 && s < i16::MAX - 10), "limiter keeps it below clipping");
+        let bpeak = boosted.iter().map(|s| (*s as i32).abs()).max().unwrap();
+        assert!(bpeak > peak, "louder setting is louder");
+
+        let half = loud_voice(&quiet, 0.5);
+        let hpeak = half.iter().map(|s| (*s as i32).abs()).max().unwrap();
+        assert!((hpeak as f32 / peak as f32 - 0.5).abs() < 0.05);
     }
 }

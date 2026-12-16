@@ -118,12 +118,13 @@ class Speaker(private val context: Context, onReady: (Boolean) -> Unit) {
      * Backup: Android plays the speech itself, panned to one side
      * (-1 = left, 1 = right). Blocking until finished. Returns false on failure.
      */
-    fun speakPanned(text: String, lang: String, pan: Float): Boolean {
+    fun speakPanned(text: String, lang: String, pan: Float, volume: Float = 1f): Boolean {
         val id = "s" + System.nanoTime()
         val latch = CountDownLatch(1)
         pending[id] = latch
         val params = Bundle().apply {
             putFloat(TextToSpeech.Engine.KEY_PARAM_PAN, pan)
+            putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, volume.coerceIn(0f, 1f))
             putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
         }
         synchronized(tts) {

@@ -8,11 +8,34 @@ pub const SAMPLE_RATE: usize = 16_000;
 const FRAME: usize = SAMPLE_RATE / 50; // 20 ms
 const START_FRAMES: usize = 3; // 60 ms of voice to start
 const END_SILENCE_FRAMES: usize = 25; // 500 ms pause ends a phrase
-const PRE_ROLL_FRAMES: usize = 15; // keep 300 ms before speech started
+const PRE_ROLL_FRAMES: usize = 25; // keep 500 ms before speech started (don't clip first word)
 const MIN_SPEECH_FRAMES: usize = 15; // ignore blips under 300 ms
 const MAX_FRAMES: usize = 50 * 12; // force a cut at 12 s
-const MIN_START_LEVEL: f32 = 0.010;
-const MIN_END_LEVEL: f32 = 0.008;
+
+/// How easily speech is picked up. Higher = hears quieter / farther voices,
+/// but also more background noise.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Sensitivity {
+    start_mult: f32,
+    min_start: f32,
+    end_mult: f32,
+    min_end: f32,
+}
+
+impl Sensitivity {
+    pub const NORMAL: Self = Self { start_mult: 3.0, min_start: 0.010, end_mult: 2.0, min_end: 0.008 };
+    pub const HIGH: Self = Self { start_mult: 2.2, min_start: 0.006, end_mult: 1.6, min_end: 0.005 };
+    pub const MAX: Self = Self { start_mult: 1.7, min_start: 0.0035, end_mult: 1.3, min_end: 0.003 };
+
+    /// 0 = normal, 1 = high (default), 2 = max.
+    pub fn from_code(code: i32) -> Self {
+        match code {
+            0 => Self::NORMAL,
+            2 => Self::MAX,
+            _ => Self::HIGH,
+        }
+    }
+}
 const NOISE_WINDOW_FRAMES: usize = 250; // last 5 s of levels
 const CALIBRATION_FRAMES: usize = 15; // listen 300 ms before detecting anything
 
@@ -28,6 +51,7 @@ pub struct Segmenter {
     /// Recent frame levels. The quietest ones tell us how loud the room is.
     levels: std::collections::VecDeque<f32>,
     noise_floor: f32,
+    sens: Sensitivity,
 }
 
 impl Default for Segmenter {
@@ -49,7 +73,12 @@ impl Segmenter {
             frames_in_speech: 0,
             levels: std::collections::VecDeque::with_capacity(NOISE_WINDOW_FRAMES + 1),
             noise_floor: 0.0,
+            sens: Sensitivity::HIGH,
         }
+    }
+
+    pub fn set_sensitivity(&mut self, sens: Sensitivity) {
+        self.sens = sens;
     }
 
     pub fn is_speaking(&self) -> bool {
@@ -58,13 +87,13 @@ impl Segmenter {
 
     /// Level that counts as someone starting to talk.
     fn start_threshold(&self) -> f32 {
-        (self.noise_floor * 3.0).max(MIN_START_LEVEL)
+        (self.noise_floor * self.sens.start_mult).max(self.sens.min_start)
     }
 
     /// Level below which a frame counts as a pause (lower than start, so
     /// soft word endings don't cut a phrase short).
     fn end_threshold(&self) -> f32 {
-        (self.noise_floor * 2.0).max(MIN_END_LEVEL)
+        (self.noise_floor * self.sens.end_mult).max(self.sens.min_end)
     }
 
     /// Room noise = 10th percentile of the last few seconds of levels.
@@ -264,6 +293,37 @@ mod tests {
             pcm.extend(silence(1000));
         }
         assert_eq!(feed(&mut s, &pcm).len(), 4);
+    }
+
+    fn quiet_voice(ms: usize) -> Vec<i16> {
+        // A soft or distant voice: about 1/20 the level of `voice`.
+        voice(ms).iter().map(|s| s / 20).collect()
+    }
+
+    #[test]
+    fn quiet_voice_heard_on_high_not_normal() {
+        let mut pcm = silence(500);
+        pcm.extend(quiet_voice(1200));
+        pcm.extend(silence(1000));
+
+        let mut normal = Segmenter::new();
+        normal.set_sensitivity(Sensitivity::NORMAL);
+        assert!(feed(&mut normal, &pcm).is_empty());
+
+        let mut high = Segmenter::new(); // default is HIGH
+        assert_eq!(feed(&mut high, &pcm).len(), 1);
+    }
+
+    #[test]
+    fn first_word_is_not_clipped() {
+        // The phrase returned should include audio from before detection kicked in.
+        let mut s = Segmenter::new();
+        let mut pcm = silence(1000);
+        pcm.extend(voice(1000));
+        pcm.extend(silence(800));
+        let out = feed(&mut s, &pcm);
+        let secs = out[0].len() as f32 / SAMPLE_RATE as f32;
+        assert!(secs >= 1.0 + 0.4, "pre-roll missing: {secs}s");
     }
 
     #[test]

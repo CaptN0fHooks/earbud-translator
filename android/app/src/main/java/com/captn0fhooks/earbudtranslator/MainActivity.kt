@@ -28,8 +28,8 @@ import android.view.WindowManager
 import android.widget.Button
 import android.widget.FrameLayout
 import android.widget.LinearLayout
-import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.SeekBar
 import android.widget.TextView
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
@@ -61,12 +61,15 @@ class MainActivity : Activity() {
     private lateinit var voiceRow: TextView
     private lateinit var downloadButton: Button
     private lateinit var voicesButton: Button
-    private lateinit var leftTile: TextView
-    private lateinit var rightTile: TextView
+    private val tiles = HashMap<Int, LinearLayout>()      // ear -> card
+    private val tileTitles = HashMap<Int, TextView>()     // ear -> "LEFT EARBUD / Spanish"
+    private val tileEqs = HashMap<Int, EqView>()          // ear -> output meter
+    private val tileVolumes = HashMap<Int, TextView>()    // ear -> "Volume 100%"
+    private lateinit var micEq: EqView
+    private val sensButtons = ArrayList<TextView>()
     private lateinit var bigButton: TextView
     private lateinit var statusText: TextView
     private lateinit var warningText: TextView
-    private lateinit var micBar: ProgressBar
     private lateinit var conversation: LinearLayout
     private lateinit var emptyHint: TextView
     private lateinit var toolsBox: LinearLayout
@@ -100,6 +103,16 @@ class MainActivity : Activity() {
         get() = prefs.getInt("spanish_ear", NativeCore.LEFT)
         set(v) { prefs.edit().putInt("spanish_ear", v).apply() }
     private val englishEar get() = if (spanishEar == NativeCore.LEFT) NativeCore.RIGHT else NativeCore.LEFT
+
+    /** Volume per physical earbud, in percent (25..300, 100 = normal). */
+    private fun volumePct(ear: Int) = prefs.getInt(if (ear == NativeCore.LEFT) "vol_left" else "vol_right", 100)
+    private fun setVolumePct(ear: Int, pct: Int) =
+        prefs.edit().putInt(if (ear == NativeCore.LEFT) "vol_left" else "vol_right", pct).apply()
+
+    /** Mic sensitivity: 0 normal, 1 high (default), 2 max. */
+    private var micSensitivity: Int
+        get() = prefs.getInt("mic_sens", 1)
+        set(v) { prefs.edit().putInt("mic_sens", v).apply() }
 
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refreshDevices()
@@ -208,13 +221,16 @@ class MainActivity : Activity() {
         col.addView(setupCard)
         col.gap(16)
 
-        // Earbud cards
-        col.addView(label(13f, sub).apply { text = "EARBUDS  ·  tap either one to swap" })
+        // Earbud cards: language, live output meter, volume
+        col.addView(label(13f, sub).apply { text = "EARBUDS" })
         col.gap(8)
-        val tiles = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        leftTile = earTile().also { tiles.addView(it, LinearLayout.LayoutParams(0, dp(110), 1f).apply { marginEnd = dp(6) }) }
-        rightTile = earTile().also { tiles.addView(it, LinearLayout.LayoutParams(0, dp(110), 1f).apply { marginStart = dp(6) }) }
-        col.addView(tiles)
+        val row = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        row.addView(earTile(NativeCore.LEFT),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginEnd = dp(6) })
+        row.addView(earTile(NativeCore.RIGHT),
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        col.addView(row)
+        col.addView(pillButton("⇄  Swap ears", cardHi) { spanishEar = englishEar; updateEarTiles() }, matchWidth(top = 8))
         updateEarTiles()
         col.gap(22)
 
@@ -229,8 +245,25 @@ class MainActivity : Activity() {
         col.gap(10)
         statusText = label(17f, bold = true).apply { gravity = Gravity.CENTER }
         col.addView(statusText, matchWidth())
-        micBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-        col.addView(micBar, matchWidth(top = 6))
+        // Live mic meter: shows the phone is picking up sound.
+        col.addView(label(12f, sub).apply { text = "🎙️ MIC"; gravity = Gravity.CENTER }, matchWidth(top = 10))
+        micEq = EqView(this, green, 20)
+        col.addView(micEq, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(46)).apply { topMargin = dp(4) })
+        // Mic sensitivity
+        val sensRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+        sensRow.addView(label(13f, sub).apply { text = "Pickup:" })
+        listOf("Normal", "High", "Max").forEachIndexed { i, name ->
+            val pill = label(14f, bold = true).apply {
+                text = name
+                gravity = Gravity.CENTER
+                setPadding(dp(14), dp(8), dp(14), dp(8))
+                setOnClickListener { micSensitivity = i; NativeCore.vadSetSensitivity(i); updateSensButtons() }
+            }
+            sensButtons += pill
+            sensRow.addView(pill, LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f).apply { marginStart = dp(6) })
+        }
+        col.addView(sensRow, matchWidth(top = 8))
+        updateSensButtons()
         warningText = label(14f, warn).apply { gravity = Gravity.CENTER; visibility = View.GONE }
         col.addView(warningText, matchWidth(top = 6))
         updateBigButton()
@@ -301,19 +334,69 @@ class MainActivity : Activity() {
         LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
             .apply { topMargin = dp(top) }
 
-    private fun earTile() = label(15f, bold = true).apply {
-        gravity = Gravity.CENTER
-        setOnClickListener { spanishEar = englishEar; updateEarTiles() }
+    private fun earTile(ear: Int): LinearLayout {
+        val tile = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(12), dp(12), dp(12), dp(10))
+        }
+        val title = label(15f, bold = true).apply { gravity = Gravity.CENTER }
+        tile.addView(title, matchWidth())
+        val eq = EqView(this, enColor, 12)
+        tile.addView(eq, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(40)).apply { topMargin = dp(8) })
+        val vol = label(13f, sub).apply { gravity = Gravity.CENTER }
+        tile.addView(vol, matchWidth(top = 8))
+        val seek = SeekBar(this).apply {
+            max = 55 // 25%..300% in 5% steps
+            progress = (volumePct(ear) - 25) / 5
+            setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+                override fun onProgressChanged(sb: SeekBar, p: Int, fromUser: Boolean) {
+                    val pct = 25 + p * 5
+                    vol.text = "Volume $pct%"
+                    if (fromUser) setVolumePct(ear, pct)
+                }
+                override fun onStartTrackingTouch(sb: SeekBar) {}
+                override fun onStopTrackingTouch(sb: SeekBar) { previewVolume(ear) }
+            })
+        }
+        vol.text = "Volume ${volumePct(ear)}%"
+        tile.addView(seek, matchWidth(top = 2))
+        tiles[ear] = tile
+        tileTitles[ear] = title
+        tileEqs[ear] = eq
+        tileVolumes[ear] = vol
+        return tile
     }
 
     private fun updateEarTiles() {
-        fun fill(tile: TextView, side: String, ear: Int) {
+        for (ear in listOf(NativeCore.LEFT, NativeCore.RIGHT)) {
+            val side = if (ear == NativeCore.LEFT) "LEFT" else "RIGHT"
             val spanish = ear == spanishEar
-            tile.text = if (spanish) "$side EARBUD\n🇪🇸 Spanish\nfor them" else "$side EARBUD\n🇺🇸 English\nfor you"
-            tile.background = rounded(card, 18, if (spanish) esColor else enColor)
+            tileTitles[ear]?.text = if (spanish) "$side EARBUD\n🇪🇸 Spanish · them" else "$side EARBUD\n🇺🇸 English · you"
+            tileEqs[ear]?.barColor = if (spanish) esColor else enColor
+            setTileActive(ear, false)
         }
-        fill(leftTile, "LEFT", NativeCore.LEFT)
-        fill(rightTile, "RIGHT", NativeCore.RIGHT)
+    }
+
+    /** Highlights the earbud card that is currently playing. */
+    private fun setTileActive(ear: Int, active: Boolean) = main.post {
+        val color = if (ear == spanishEar) esColor else enColor
+        tiles[ear]?.background = if (active) rounded(cardHi, 18, white) else rounded(card, 18, color)
+    }
+
+    private fun updateSensButtons() {
+        sensButtons.forEachIndexed { i, b ->
+            val on = i == micSensitivity
+            b.background = rounded(if (on) green else cardHi, 20)
+            b.setTextColor(if (on) Color.BLACK else white)
+        }
+    }
+
+    /** Short sample at the new volume so you can hear the change. */
+    private fun previewVolume(ear: Int) {
+        val sp = speaker ?: return
+        if (!speakerReady || muted.get()) return
+        val lang = if (ear == spanishEar) "es" else "en"
+        worker.execute { speak(sp, if (lang == "es") "Volumen" else "Volume", lang, ear) }
     }
 
     private fun updateBigButton() {
@@ -535,6 +618,7 @@ class MainActivity : Activity() {
         }
         // Use the PHONE's mic: the earbud mic would force mono call mode.
         builtInMic()?.let { rec.setPreferredDevice(it) }
+        NativeCore.vadSetSensitivity(micSensitivity)
         rec.startRecording()
         recorder = rec
         micRunning = true
@@ -551,8 +635,7 @@ class MainActivity : Activity() {
                 val n = rec.read(buf, 0, buf.size)
                 if (n <= 0) continue
                 val chunk = if (n == buf.size) buf else buf.copyOf(n)
-                val level = NativeCore.rmsLevel(chunk)
-                main.post { micBar.progress = (level * 400).toInt().coerceIn(0, 100) }
+                micEq.push(NativeCore.spectrumBands(chunk, micRate, 1, 0, 20))
 
                 if (!modelReady) continue
                 if (muted.get()) { needsReset = true; continue } // don't hear our own translation
@@ -579,7 +662,7 @@ class MainActivity : Activity() {
         recorder = null
         window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (::bigButton.isInitialized) updateBigButton()
-        if (::micBar.isInitialized) micBar.progress = 0
+        if (::micEq.isInitialized) micEq.clear()
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
@@ -657,7 +740,14 @@ class MainActivity : Activity() {
             if (wav != null && playWav(wav, ear)) return ""
             log("Main voice path failed (${sp.lastError}); using backup")
             val pan = if (ear == NativeCore.LEFT) -1f else 1f
-            return if (sp.speakPanned(text, lang, pan)) " · backup voice" else null
+            val stop = AtomicBoolean(false)
+            fakeMeter(ear, stop)
+            val ok = try {
+                sp.speakPanned(text, lang, pan, (volumePct(ear) / 100f).coerceAtMost(1f))
+            } finally {
+                stop.set(true)
+            }
+            return if (ok) " · backup voice" else null
         } finally {
             Thread.sleep(250) // let the room go quiet before listening again
             muted.set(false)
@@ -665,19 +755,33 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Plays TTS WAV audio in one ear. Blocking. */
+    /** Plays TTS WAV audio in one ear at that earbud's volume. Blocking. */
     private fun playWav(wav: ByteArray, ear: Int): Boolean {
         val rate = NativeCore.wavSampleRate(wav)
-        val pcm = NativeCore.wavToStereo(wav, ear)
+        val pcm = NativeCore.wavToStereo(wav, ear, volumePct(ear) / 100f)
         if (rate <= 0 || pcm == null || pcm.isEmpty()) return false
-        return playStereo(pcm, rate, AudioAttributes.CONTENT_TYPE_SPEECH) != null
+        return playStereo(pcm, rate, AudioAttributes.CONTENT_TYPE_SPEECH, ear) != null
+    }
+
+    /** Animated meter for the backup voice path (no audio data to analyze there). */
+    private fun fakeMeter(ear: Int, stop: AtomicBoolean) {
+        val eq = tileEqs[ear] ?: return
+        setTileActive(ear, true)
+        Thread {
+            val rnd = java.util.Random()
+            while (!stop.get()) {
+                eq.push(FloatArray(12) { i -> (0.35f + 0.5f * rnd.nextFloat()) * (1f - i / 20f) })
+                Thread.sleep(60)
+            }
+            setTileActive(ear, false)
+        }.start()
     }
 
     /** Result of a successful playback; [device] may be null if Android didn't report it. */
     private class Played(val device: AudioDeviceInfo?)
 
     /** Plays interleaved stereo PCM16. Blocking. Returns null on failure. */
-    private fun playStereo(pcm: ShortArray, rate: Int, contentType: Int): Played? {
+    private fun playStereo(pcm: ShortArray, rate: Int, contentType: Int, meterEar: Int? = null): Played? {
         return try {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
@@ -700,13 +804,33 @@ class MainActivity : Activity() {
                 track.release()
                 return null
             }
+            val eq = meterEar?.let { tileEqs[it] }
+            if (meterEar != null) setTileActive(meterEar, true)
             track.play()
-            Thread.sleep(150)
-            val routed = track.routedDevice
-            val millis = (pcm.size / 2) * 1000L / rate
-            Thread.sleep((millis - 150).coerceAtLeast(0) + 120)
+            // Follow the playback position and feed that earbud's meter with what's playing now.
+            val totalFrames = pcm.size / 2
+            val started = System.currentTimeMillis()
+            val limitMs = totalFrames * 1000L / rate + 1500
+            var routed: AudioDeviceInfo? = null
+            while (true) {
+                val elapsed = System.currentTimeMillis() - started
+                val head = track.playbackHeadPosition
+                if (head >= totalFrames || elapsed > limitMs) break
+                if (routed == null && elapsed > 150) routed = track.routedDevice
+                if (eq != null && meterEar != null) {
+                    val from = head * 2
+                    val to = minOf(pcm.size, from + 2048)
+                    if (to - from > 64) {
+                        eq.push(NativeCore.spectrumBands(pcm.copyOfRange(from, to), rate, 2, meterEar, 12))
+                    }
+                }
+                Thread.sleep(40)
+            }
+            if (routed == null) routed = track.routedDevice
+            Thread.sleep(100)
             track.stop()
             track.release()
+            if (meterEar != null) setTileActive(meterEar, false)
             Played(routed)
         } catch (e: Exception) {
             log("Playback error: ${e.message}")
@@ -748,10 +872,10 @@ class MainActivity : Activity() {
         worker.execute {
             muted.set(true)
             val left = playStereo(NativeCore.generateTone(660, 700, playRate, NativeCore.LEFT), playRate,
-                AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                AudioAttributes.CONTENT_TYPE_SONIFICATION, NativeCore.LEFT)
             Thread.sleep(500)
             val right = playStereo(NativeCore.generateTone(990, 700, playRate, NativeCore.RIGHT), playRate,
-                AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                AudioAttributes.CONTENT_TYPE_SONIFICATION, NativeCore.RIGHT)
             muted.set(false)
             val mic = recorder?.routedDevice
             val verdict = when {

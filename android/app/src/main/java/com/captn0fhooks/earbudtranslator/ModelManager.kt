@@ -9,12 +9,12 @@ import java.net.URL
 class ModelManager(context: Context) {
 
     companion object {
-        // Multilingual "small" model, compressed (q5_1), ~190 MB. Much better
-        // Spanish than "base" and still fast on the S26+.
-        const val MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
-        const val MODEL_NAME = "ggml-small-q5_1.bin"
-        // Older models from earlier builds, deleted to free space.
-        private val OLD_MODELS = listOf("ggml-base.bin", "ggml-base.bin.part")
+        // Multilingual "base" model (English + Spanish), ~148 MB. Accurate on
+        // Mike's tests and ~4x faster than "small", which matters for real time.
+        const val MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
+        const val MODEL_NAME = "ggml-base.bin"
+        // Models from earlier builds, deleted to free space.
+        private val OLD_MODELS = listOf("ggml-small-q5_1.bin", "ggml-small-q5_1.bin.part")
         private const val MIN_VALID_BYTES = 100L * 1024 * 1024
     }
 

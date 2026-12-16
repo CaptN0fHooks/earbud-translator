@@ -7,7 +7,7 @@
 pub const SAMPLE_RATE: usize = 16_000;
 const FRAME: usize = SAMPLE_RATE / 50; // 20 ms
 const START_FRAMES: usize = 3; // 60 ms of voice to start
-const END_SILENCE_FRAMES: usize = 35; // 700 ms pause ends a phrase
+const END_SILENCE_FRAMES: usize = 25; // 500 ms pause ends a phrase
 const PRE_ROLL_FRAMES: usize = 15; // keep 300 ms before speech started
 const MIN_SPEECH_FRAMES: usize = 15; // ignore blips under 300 ms
 const MAX_FRAMES: usize = 50 * 12; // force a cut at 12 s

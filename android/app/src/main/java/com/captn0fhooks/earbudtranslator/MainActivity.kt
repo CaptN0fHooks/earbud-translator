@@ -72,7 +72,7 @@ class MainActivity : Activity() {
         } else if (models.isDownloaded()) {
             loadModel()
         } else {
-            modelText.text = "Speech model: not downloaded yet (≈190 MB, one time — use Wi-Fi)."
+            modelText.text = "Speech model: not downloaded yet (≈148 MB, one time — use Wi-Fi)."
             downloadButton.visibility = View.VISIBLE
         }
         refreshDevices()

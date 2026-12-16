@@ -37,5 +37,5 @@ cd ../android && ./gradlew assembleDebug
 ## Notes
 
 - `android/app/debug.keystore` is a throwaway debug key with the standard public `android` passwords. It's committed so every build installs as an update. Swap it for a real release key before ever publishing to the Play Store.
-- The speech model (Whisper `ggml-small-q5_1.bin`, ~190 MB) downloads once inside the app; after that, recognition runs fully offline.
+- The speech model (Whisper `ggml-base.bin`, ~148 MB) downloads once inside the app; after that, recognition runs fully offline.
 - The app records with the **phone's** mic on purpose: using the earbuds' mic forces Bluetooth into mono call mode, which breaks the left/right split.

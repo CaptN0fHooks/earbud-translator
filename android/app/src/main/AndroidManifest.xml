@@ -2,13 +2,21 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
-    <!-- One-time download of the speech model -->
+    <!-- One-time downloads: speech model and translation packs -->
     <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- Android 11+ hides text-to-speech engines from apps unless they declare this.
+         Without it the phone's voices can't be used at all. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.TTS_SERVICE" />
+        </intent>
+    </queries>
 
     <application
         android:label="Earbud Translator"
         android:icon="@android:drawable/ic_btn_speak_now"
-        android:theme="@android:style/Theme.DeviceDefault"
+        android:theme="@android:style/Theme.DeviceDefault.NoActionBar"
         android:allowBackup="false">
 
         <activity

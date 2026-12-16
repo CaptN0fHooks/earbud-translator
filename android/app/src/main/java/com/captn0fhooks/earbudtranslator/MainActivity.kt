@@ -5,7 +5,9 @@ import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
 import android.media.AudioAttributes
 import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
@@ -18,9 +20,13 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.speech.tts.TextToSpeech
+import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
+import android.view.WindowManager
 import android.widget.Button
+import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
@@ -30,56 +36,79 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Translator: hears a phrase, detects English vs Spanish, translates it, and speaks
- * the translation into one earbud (Spanish -> the other person's ear, English -> yours).
- * Ear test (kept below): phone mic on, earbuds stay stereo, beep per ear.
+ * Earbud Translator.
+ * Hears a phrase, detects English vs Spanish, translates it, and speaks the
+ * translation into one earbud: Spanish -> the other person's ear, English -> yours.
  */
 class MainActivity : Activity() {
 
-    private lateinit var audioManager: AudioManager
-    private lateinit var devicesText: TextView
-    private lateinit var micButton: Button
+    // ---------- Colors ----------
+    private val bg = Color.parseColor("#0F1115")
+    private val card = Color.parseColor("#1B1F27")
+    private val cardHi = Color.parseColor("#252B36")
+    private val white = Color.WHITE
+    private val sub = Color.parseColor("#9AA3B2")
+    private val green = Color.parseColor("#22C55E")
+    private val red = Color.parseColor("#EF4444")
+    private val enColor = Color.parseColor("#3B82F6") // English = blue
+    private val esColor = Color.parseColor("#F59E0B") // Spanish = amber
+    private val warn = Color.parseColor("#FBBF24")
+
+    // ---------- Views ----------
+    private lateinit var setupCard: LinearLayout
+    private lateinit var modelRow: TextView
+    private lateinit var translateRow: TextView
+    private lateinit var voiceRow: TextView
+    private lateinit var downloadButton: Button
+    private lateinit var voicesButton: Button
+    private lateinit var leftTile: TextView
+    private lateinit var rightTile: TextView
+    private lateinit var bigButton: TextView
+    private lateinit var statusText: TextView
+    private lateinit var warningText: TextView
     private lateinit var micBar: ProgressBar
+    private lateinit var conversation: LinearLayout
+    private lateinit var emptyHint: TextView
+    private lateinit var toolsBox: LinearLayout
+    private lateinit var toolsToggle: TextView
+    private lateinit var devicesText: TextView
     private lateinit var verdictText: TextView
     private lateinit var logText: TextView
-    private lateinit var modelText: TextView
-    private lateinit var downloadButton: Button
-    private lateinit var listenText: TextView
-    private lateinit var transcriptText: TextView
-    private lateinit var setupText: TextView
-    private lateinit var voicesButton: Button
-    private lateinit var earButton: Button
 
+    // ---------- State ----------
+    private lateinit var audioManager: AudioManager
+    private lateinit var models: ModelManager
+    private val main = Handler(Looper.getMainLooper())
+    private val worker = Executors.newSingleThreadExecutor()
+    private val busy = AtomicInteger(0)
+    private val muted = AtomicBoolean(false) // true while a translation plays
     private val translator = Translator()
     private var speaker: Speaker? = null
     @Volatile private var speakerReady = false
-    private var translateStatus = "Translation: preparing…"
-    private var voiceStatus = "Voices: checking…"
+    @Volatile private var modelReady = false
+    @Volatile private var hasEnVoice = false
+    @Volatile private var hasEsVoice = false
 
-    /** True while a translation is playing, so the mic doesn't translate it again. */
-    private val muted = AtomicBoolean(false)
+    private val playRate = 48_000
+    private val micRate = 16_000
+    @Volatile private var micRunning = false
+    private var recorder: AudioRecord? = null
+    private var micThread: Thread? = null
+
     private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
     private var spanishEar: Int
         get() = prefs.getInt("spanish_ear", NativeCore.LEFT)
         set(v) { prefs.edit().putInt("spanish_ear", v).apply() }
     private val englishEar get() = if (spanishEar == NativeCore.LEFT) NativeCore.RIGHT else NativeCore.LEFT
 
-    private lateinit var models: ModelManager
-    private val sttWorker = Executors.newSingleThreadExecutor()
-    private val busyTranscribing = AtomicInteger(0)
-
-    private val main = Handler(Looper.getMainLooper())
-    private val playRate = 48_000 // beeps / speech output
-    private val micRate = 16_000 // what Whisper expects
-
-    @Volatile private var micRunning = false
-    private var recorder: AudioRecord? = null
-    private var micThread: Thread? = null
-
     private val deviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(added: Array<out AudioDeviceInfo>) = refreshDevices()
         override fun onAudioDevicesRemoved(removed: Array<out AudioDeviceInfo>) = refreshDevices()
     }
+
+    // =====================================================================
+    // Lifecycle
+    // =====================================================================
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -87,18 +116,24 @@ class MainActivity : Activity() {
         models = ModelManager(this)
         setContentView(buildUi())
         log("Loaded ${NativeCore.version()}")
+
         if (NativeCore.isModelLoaded()) {
-            showModelReady()
+            modelReady = true
         } else if (models.isDownloaded()) {
             loadModel()
-        } else {
-            modelText.text = "Speech model: not downloaded yet (≈148 MB, one time — use Wi-Fi)."
-            downloadButton.visibility = View.VISIBLE
         }
-        refreshDevices()
-        audioManager.registerAudioDeviceCallback(deviceCallback, main)
         prepareTranslation()
         prepareVoices()
+        refreshSetup()
+        refreshDevices()
+        audioManager.registerAudioDeviceCallback(deviceCallback, main)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        // Coming back from the voice settings screen: re-check voices.
+        speaker?.let { if (speakerReady) checkVoices(it) }
+        refreshWarnings()
     }
 
     override fun onStop() {
@@ -108,70 +143,146 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
-        sttWorker.shutdownNow()
+        worker.shutdownNow()
         translator.close()
         speaker?.shutdown()
         super.onDestroy()
     }
 
-    // ---------- UI ----------
+    // =====================================================================
+    // UI building
+    // =====================================================================
 
     private fun dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 
+    private fun rounded(color: Int, radiusDp: Int = 18, strokeColor: Int? = null): GradientDrawable =
+        GradientDrawable().apply {
+            setColor(color)
+            cornerRadius = dp(radiusDp).toFloat()
+            if (strokeColor != null) setStroke(dp(2), strokeColor)
+        }
+
+    private fun label(size: Float, color: Int = white, bold: Boolean = false) = TextView(this).apply {
+        textSize = size
+        setTextColor(color)
+        if (bold) setTypeface(typeface, Typeface.BOLD)
+    }
+
+    private fun pillButton(text: String, color: Int, onClick: () -> Unit) = Button(this).apply {
+        this.text = text
+        isAllCaps = false
+        textSize = 15f
+        setTextColor(white)
+        background = rounded(color, 24)
+        setOnClickListener { onClick() }
+    }
+
+    private fun LinearLayout.gap(h: Int) = addView(View(context), LinearLayout.LayoutParams(1, dp(h)))
+
     private fun buildUi(): View {
-        val pad = dp(20)
         val col = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(pad, pad, pad, pad)
-        }
-        fun text(size: Float, bold: Boolean = false) = TextView(this).apply {
-            textSize = size
-            if (bold) setTypeface(typeface, Typeface.BOLD)
-            setPadding(0, dp(6), 0, dp(6))
-        }
-        fun button(label: String, onClick: () -> Unit) = Button(this).apply {
-            text = label
-            setOnClickListener { onClick() }
+            setPadding(dp(18), dp(12), dp(18), dp(32))
         }
 
-        col.addView(text(24f, bold = true).apply { text = "Translator" })
-        col.addView(text(15f).apply {
-            text = "Give the other person the earbud marked for Spanish. Tap Start mic and talk " +
-                "normally, pausing between sentences. Each of you hears the other in your own language."
-        })
-        earButton = button("") { swapEars() }.also { col.addView(it) }
-        updateEarButton()
-        modelText = text(14f).also { col.addView(it) }
-        setupText = text(14f).also { col.addView(it) }
-        voicesButton = button("Install Spanish voice") { openVoiceSettings() }.apply {
-            visibility = View.GONE
-        }.also { col.addView(it) }
-        downloadButton = button("Download speech model") { downloadModel() }.apply {
-            visibility = View.GONE
-        }.also { col.addView(it) }
-        micButton = button("Start mic") { if (micRunning) stopMic() else startMic() }.also { col.addView(it) }
+        // Title
+        col.addView(label(26f, bold = true).apply { text = "Earbud Translator" })
+        col.addView(label(14f, sub).apply { text = "English ⇄ Spanish, spoken into each earbud" })
+        col.gap(16)
+
+        // Setup checklist (hidden once everything is ready)
+        setupCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = rounded(card)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        setupCard.addView(label(17f, bold = true).apply { text = "Getting ready (one time)" })
+        modelRow = label(15f).also { setupCard.addView(it) }
+        translateRow = label(15f).also { setupCard.addView(it) }
+        voiceRow = label(15f).also { setupCard.addView(it) }
+        listOf(modelRow, translateRow, voiceRow).forEach { it.setPadding(0, dp(8), 0, 0) }
+        downloadButton = pillButton("Download speech model (148 MB, use Wi-Fi)", enColor) { downloadModel() }
+        setupCard.addView(downloadButton, matchWidth(top = 12))
+        voicesButton = pillButton("Add missing voice", esColor) { openVoiceSettings() }
+        setupCard.addView(voicesButton, matchWidth(top = 8))
+        col.addView(setupCard)
+        col.gap(16)
+
+        // Earbud cards
+        col.addView(label(13f, sub).apply { text = "EARBUDS  ·  tap either one to swap" })
+        col.gap(8)
+        val tiles = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        leftTile = earTile().also { tiles.addView(it, LinearLayout.LayoutParams(0, dp(110), 1f).apply { marginEnd = dp(6) }) }
+        rightTile = earTile().also { tiles.addView(it, LinearLayout.LayoutParams(0, dp(110), 1f).apply { marginStart = dp(6) }) }
+        col.addView(tiles)
+        updateEarTiles()
+        col.gap(22)
+
+        // Big start/stop button
+        bigButton = label(24f, bold = true).apply {
+            gravity = Gravity.CENTER
+            setOnClickListener { if (micRunning) stopMic() else startMic() }
+        }
+        val holder = FrameLayout(this)
+        holder.addView(bigButton, FrameLayout.LayoutParams(dp(170), dp(170), Gravity.CENTER))
+        col.addView(holder, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, dp(176)))
+        col.gap(10)
+        statusText = label(17f, bold = true).apply { gravity = Gravity.CENTER }
+        col.addView(statusText, matchWidth())
         micBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-            .also { col.addView(it) }
-        listenText = text(15f, bold = true).also { col.addView(it) }
-        transcriptText = text(18f).also { col.addView(it) }
+        col.addView(micBar, matchWidth(top = 6))
+        warningText = label(14f, warn).apply { gravity = Gravity.CENTER; visibility = View.GONE }
+        col.addView(warningText, matchWidth(top = 6))
+        updateBigButton()
+        col.gap(18)
 
-        col.addView(text(22f, bold = true).apply {
-            text = "Ear Test"
-            setPadding(0, dp(28), 0, dp(6))
+        // Conversation
+        val convHeader = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        convHeader.addView(label(13f, sub).apply { text = "CONVERSATION  ·  newest on top" },
+            LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+        convHeader.addView(label(13f, enColor, bold = true).apply {
+            text = "Clear"
+            setOnClickListener { conversation.removeAllViews(); conversation.addView(emptyHint) }
         })
-        col.addView(text(15f).apply {
-            text = "With both AirPods in and the mic on, tap Run full test: " +
-                "low beep LEFT ear only, then high beep RIGHT ear only."
-        })
-        devicesText = text(14f).also { col.addView(it) }
-        col.addView(button("Run full test") { runFullTest() })
-        col.addView(button("Beep LEFT") { playAsync(NativeCore.LEFT) })
-        col.addView(button("Beep RIGHT") { playAsync(NativeCore.RIGHT) })
-        verdictText = text(17f, bold = true).also { col.addView(it) }
-        logText = text(13f).apply { typeface = Typeface.MONOSPACE }.also { col.addView(it) }
+        col.addView(convHeader)
+        col.gap(8)
+        conversation = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        emptyHint = label(15f, sub).apply {
+            text = "Tap Start and talk. Pause briefly after each sentence. " +
+                "What you say and its translation will show up here."
+        }
+        conversation.addView(emptyHint)
+        col.addView(conversation)
+        col.gap(24)
 
-        val scroll = ScrollView(this).apply { addView(col) }
-        // Android 15+ draws apps edge-to-edge; keep content clear of the status/nav bars.
+        // Tools (hidden by default)
+        toolsToggle = label(15f, sub, bold = true).apply {
+            text = "▸ Tools & troubleshooting"
+            setOnClickListener {
+                val show = toolsBox.visibility != View.VISIBLE
+                toolsBox.visibility = if (show) View.VISIBLE else View.GONE
+                text = if (show) "▾ Tools & troubleshooting" else "▸ Tools & troubleshooting"
+            }
+        }
+        col.addView(toolsToggle)
+        toolsBox = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            background = rounded(card)
+            setPadding(dp(16), dp(14), dp(16), dp(14))
+        }
+        toolsBox.addView(pillButton("🔊 Test voices (Spanish ear, then English ear)", cardHi) { testVoices() }, matchWidth())
+        toolsBox.addView(pillButton("🎧 Beep test (needs mic on): left, then right", cardHi) { runBeepTest() }, matchWidth(top = 8))
+        verdictText = label(15f, bold = true).also { toolsBox.addView(it, matchWidth(top = 8)) }
+        devicesText = label(14f, sub).also { toolsBox.addView(it, matchWidth(top = 8)) }
+        logText = label(12f, sub).apply { typeface = Typeface.MONOSPACE }.also { toolsBox.addView(it, matchWidth(top = 8)) }
+        col.addView(toolsBox, matchWidth(top = 8))
+
+        val scroll = ScrollView(this).apply {
+            setBackgroundColor(bg)
+            addView(col)
+        }
+        // Android 15+ draws edge-to-edge; keep content clear of the status/nav bars.
         scroll.setOnApplyWindowInsetsListener { v, insets ->
             if (Build.VERSION.SDK_INT >= 30) {
                 val bars = insets.getInsets(WindowInsets.Type.systemBars())
@@ -186,47 +297,225 @@ class MainActivity : Activity() {
         return scroll
     }
 
+    private fun matchWidth(top: Int = 0) =
+        LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT)
+            .apply { topMargin = dp(top) }
+
+    private fun earTile() = label(15f, bold = true).apply {
+        gravity = Gravity.CENTER
+        setOnClickListener { spanishEar = englishEar; updateEarTiles() }
+    }
+
+    private fun updateEarTiles() {
+        fun fill(tile: TextView, side: String, ear: Int) {
+            val spanish = ear == spanishEar
+            tile.text = if (spanish) "$side EARBUD\n🇪🇸 Spanish\nfor them" else "$side EARBUD\n🇺🇸 English\nfor you"
+            tile.background = rounded(card, 18, if (spanish) esColor else enColor)
+        }
+        fill(leftTile, "LEFT", NativeCore.LEFT)
+        fill(rightTile, "RIGHT", NativeCore.RIGHT)
+    }
+
+    private fun updateBigButton() {
+        bigButton.text = if (micRunning) "STOP" else "START"
+        bigButton.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(if (micRunning) red else green)
+        }
+        updateStatus()
+    }
+
+    private fun updateStatus() {
+        statusText.text = when {
+            !micRunning -> if (allReady()) "Ready" else "Finish setup above, then tap Start"
+            !modelReady -> "Mic on — speech model still loading"
+            muted.get() -> "🔊 Speaking translation…"
+            NativeCore.vadIsSpeaking() -> "🎙️ Hearing speech…"
+            busy.get() > 0 -> "⏳ Translating…"
+            else -> "👂 Listening…"
+        }
+        statusText.setTextColor(if (micRunning) white else sub)
+    }
+
+    private fun allReady() = modelReady && translator.ready && speakerReady && hasEnVoice && hasEsVoice
+
+    private fun refreshSetup() {
+        modelRow.text = when {
+            modelReady -> "✅ Speech recognition"
+            models.isDownloaded() -> "⏳ Speech recognition: loading…"
+            else -> "⬜ Speech recognition: needs download"
+        }
+        downloadButton.visibility = if (!modelReady && !models.isDownloaded()) View.VISIBLE else View.GONE
+        translateRow.text = translateStatus
+        voiceRow.text = voiceStatus
+        voicesButton.visibility = if (speakerReady && (!hasEnVoice || !hasEsVoice)) View.VISIBLE else View.GONE
+        setupCard.visibility = if (allReady()) View.GONE else View.VISIBLE
+        updateStatus()
+    }
+
+    private fun refreshWarnings() {
+        val vol = audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+        val max = audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+        val earbuds = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any { isStereoBluetooth(it) }
+        val msg = when {
+            vol == 0 -> "🔇 Media volume is off — turn it up with the volume buttons"
+            vol * 4 < max -> "🔉 Media volume is low — turn it up to hear translations"
+            !earbuds -> "🎧 Earbuds not connected — translations will play on the phone"
+            else -> ""
+        }
+        warningText.text = msg
+        warningText.visibility = if (msg.isEmpty()) View.GONE else View.VISIBLE
+    }
+
     private fun log(msg: String) {
         main.post { logText.append("• $msg\n") }
     }
 
-    // ---------- Devices ----------
+    // =====================================================================
+    // Conversation entries
+    // =====================================================================
 
-    private fun describe(d: AudioDeviceInfo?): String {
-        if (d == null) return "unknown"
-        val kind = when (d.type) {
-            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "phone mic"
-            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "phone speaker"
-            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "phone earpiece"
-            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth stereo (A2DP)"
-            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth CALL MODE (mono)"
-            AudioDeviceInfo.TYPE_BLE_HEADSET -> "Bluetooth LE audio"
-            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired headphones"
-            AudioDeviceInfo.TYPE_USB_HEADSET -> "USB headset"
-            else -> "type ${d.type}"
+    /** One bubble. Spanish speaker's bubbles are amber, English speaker's blue. */
+    private inner class Entry(heardLang: String, heard: String) {
+        private lateinit var translationView: TextView
+        private lateinit var footerView: TextView
+
+        init {
+            main.post {
+                if (emptyHint.parent != null) conversation.removeView(emptyHint)
+                val fromEs = heardLang == "es"
+                val bubble = LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    background = rounded(card, 16, if (fromEs) esColor else enColor)
+                    setPadding(dp(14), dp(12), dp(14), dp(12))
+                }
+                bubble.addView(label(14f, sub).apply {
+                    text = (if (fromEs) "🇪🇸 They said: " else "🇺🇸 You said: ") + heard
+                })
+                translationView = label(19f, bold = true).apply { text = "…" }
+                bubble.addView(translationView, matchWidth(top = 6))
+                footerView = label(13f, sub).apply { text = "" }
+                bubble.addView(footerView, matchWidth(top = 6))
+                val lp = matchWidth(top = 0).apply { bottomMargin = dp(10) }
+                conversation.addView(bubble, 0, lp)
+                while (conversation.childCount > 40) conversation.removeViewAt(conversation.childCount - 1)
+            }
         }
-        val name = d.productName?.toString().orEmpty()
-        return if (name.isBlank()) kind else "$kind — $name"
+
+        fun translation(text: String) = main.post { translationView.text = text }
+        fun footer(text: String, color: Int = sub) = main.post {
+            footerView.text = text
+            footerView.setTextColor(color)
+        }
     }
+
+    // =====================================================================
+    // Setup: speech model, translation packs, voices
+    // =====================================================================
+
+    private var translateStatus = "⏳ Translation packs: preparing…"
+    private var voiceStatus = "⏳ Voices: checking…"
+
+    private fun downloadModel() {
+        downloadButton.isEnabled = false
+        Thread {
+            try {
+                models.download { pct -> main.post { modelRow.text = "⬇️ Speech recognition: downloading $pct%" } }
+                main.post { loadModel() }
+            } catch (e: Exception) {
+                main.post {
+                    modelRow.text = "⚠️ Download failed: ${e.message}. Check Wi-Fi and try again."
+                    downloadButton.isEnabled = true
+                }
+            }
+        }.start()
+    }
+
+    private fun loadModel() {
+        modelRow.text = "⏳ Speech recognition: loading…"
+        downloadButton.visibility = View.GONE
+        Thread {
+            val err = NativeCore.loadModel(models.modelFile.absolutePath, WHISPER_THREADS)
+            main.post {
+                if (err.isEmpty()) {
+                    modelReady = true
+                } else {
+                    log("Model load failed: $err")
+                    models.modelFile.delete()
+                    downloadButton.isEnabled = true
+                }
+                refreshSetup()
+            }
+        }.start()
+    }
+
+    private fun prepareTranslation() {
+        translateStatus = "⬇️ Translation packs: downloading (about 60 MB)…"
+        Thread {
+            translateStatus = try {
+                translator.prepare()
+                "✅ Translation (works offline)"
+            } catch (e: Exception) {
+                "⚠️ Translation packs failed: ${e.message}. Check internet, then reopen the app."
+            }
+            main.post { refreshSetup() }
+        }.start()
+    }
+
+    private fun prepareVoices() {
+        speaker = Speaker(this) { ok ->
+            main.post {
+                val sp = speaker
+                if (!ok || sp == null) {
+                    voiceStatus = "⚠️ Voices: the phone's text-to-speech didn't start"
+                    refreshSetup()
+                } else {
+                    speakerReady = true
+                    checkVoices(sp)
+                }
+            }
+        }
+    }
+
+    private fun checkVoices(sp: Speaker) {
+        hasEnVoice = sp.hasEnglish()
+        hasEsVoice = sp.hasSpanish()
+        voiceStatus = when {
+            hasEnVoice && hasEsVoice -> "✅ Voices (${sp.engineLabel})"
+            !hasEsVoice && !hasEnVoice -> "⬜ Voices: English and Spanish missing"
+            !hasEsVoice -> "⬜ Voices: Spanish voice missing"
+            else -> "⬜ Voices: English voice missing"
+        }
+        log("Voice engine: ${sp.engineLabel}, English=$hasEnVoice, Spanish=$hasEsVoice")
+        refreshSetup()
+    }
+
+    private fun openVoiceSettings() {
+        val intents = listOf(
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA),
+        )
+        for (i in intents) {
+            try {
+                startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return
+            } catch (e: Exception) {
+                // try the next one
+            }
+        }
+        voiceRow.text = "Open Settings → General management → Text-to-speech and add a Spanish voice."
+    }
+
+    // =====================================================================
+    // Mic + phrase detection
+    // =====================================================================
 
     private fun isStereoBluetooth(d: AudioDeviceInfo?) =
         d?.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP || d?.type == AudioDeviceInfo.TYPE_BLE_HEADSET
 
-    private fun refreshDevices() {
-        val outs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
-        val bt = outs.filter { isStereoBluetooth(it) || it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
-        devicesText.text = if (bt.isEmpty()) {
-            "Earbuds: not connected — pair your AirPods in Bluetooth settings."
-        } else {
-            "Earbuds: " + bt.joinToString("; ") { describe(it) }
-        }
-    }
-
     private fun builtInMic(): AudioDeviceInfo? =
         audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
             .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_MIC }
-
-    // ---------- Mic ----------
 
     @SuppressLint("MissingPermission")
     private fun startMic() {
@@ -234,9 +523,7 @@ class MainActivity : Activity() {
             requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_MIC)
             return
         }
-        val minBuf = AudioRecord.getMinBufferSize(
-            micRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
-        )
+        val minBuf = AudioRecord.getMinBufferSize(micRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT)
         val rec = AudioRecord(
             MediaRecorder.AudioSource.VOICE_RECOGNITION, micRate,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4
@@ -246,17 +533,17 @@ class MainActivity : Activity() {
             rec.release()
             return
         }
-        // Use the PHONE's mic, not the earbuds' mic. The earbud mic forces mono call mode.
+        // Use the PHONE's mic: the earbud mic would force mono call mode.
         builtInMic()?.let { rec.setPreferredDevice(it) }
         rec.startRecording()
         recorder = rec
         micRunning = true
-        micButton.text = "Stop mic"
-
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        updateBigButton()
+        refreshWarnings()
         NativeCore.vadReset()
-        updateListenText(false)
-        // ~64 ms chunks keep the level bar and phrase detection responsive.
-        val buf = ShortArray(1024)
+
+        val buf = ShortArray(1024) // ~64 ms
         micThread = Thread {
             var wasSpeaking = false
             var needsReset = false
@@ -267,30 +554,21 @@ class MainActivity : Activity() {
                 val level = NativeCore.rmsLevel(chunk)
                 main.post { micBar.progress = (level * 400).toInt().coerceIn(0, 100) }
 
-                if (!NativeCore.isModelLoaded()) continue
-                if (muted.get()) {
-                    // Our own translation is playing: don't listen to it.
-                    needsReset = true
-                    continue
-                }
-                if (needsReset) {
-                    NativeCore.vadReset()
-                    needsReset = false
-                }
+                if (!modelReady) continue
+                if (muted.get()) { needsReset = true; continue } // don't hear our own translation
+                if (needsReset) { NativeCore.vadReset(); needsReset = false }
+
                 val phrase = NativeCore.vadPush(chunk)
                 val speaking = NativeCore.vadIsSpeaking()
                 if (speaking != wasSpeaking) {
                     wasSpeaking = speaking
-                    main.post { updateListenText(speaking) }
+                    main.post { updateStatus() }
                 }
-                if (phrase != null) transcribeAsync(phrase)
+                if (phrase != null) handlePhraseAsync(phrase)
             }
         }.also { it.start() }
 
-        main.postDelayed({
-            log("Mic is using: ${describe(rec.routedDevice)}")
-            refreshDevices()
-        }, 600)
+        main.postDelayed({ log("Mic: ${describe(rec.routedDevice)}") }, 600)
     }
 
     private fun stopMic() {
@@ -299,92 +577,37 @@ class MainActivity : Activity() {
         micThread = null
         recorder?.run { stop(); release() }
         recorder = null
-        if (::micButton.isInitialized) micButton.text = "Start mic"
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (::bigButton.isInitialized) updateBigButton()
         if (::micBar.isInitialized) micBar.progress = 0
-        if (::listenText.isInitialized) listenText.text = ""
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
         super.onRequestPermissionsResult(requestCode, permissions, results)
-        if (requestCode == REQ_MIC && results.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
-            startMic()
-        } else if (requestCode == REQ_MIC) {
-            log("Mic permission denied — the translator needs it.")
-        }
+        if (requestCode != REQ_MIC) return
+        if (results.firstOrNull() == PackageManager.PERMISSION_GRANTED) startMic()
+        else statusText.text = "The translator needs microphone permission"
     }
 
-    // ---------- Speech (step 3) ----------
+    // =====================================================================
+    // Pipeline: phrase -> text -> translation -> voice in the right ear
+    // =====================================================================
 
-    private fun showModelReady() {
-        modelText.text = "Speech model: ready ✅ (works offline)"
-        downloadButton.visibility = View.GONE
-    }
-
-    private fun downloadModel() {
-        downloadButton.isEnabled = false
-        modelText.text = "Downloading speech model… 0%"
-        Thread {
-            try {
-                models.download { pct -> main.post { modelText.text = "Downloading speech model… $pct%" } }
-                main.post { loadModel() }
-            } catch (e: Exception) {
-                main.post {
-                    modelText.text = "Download failed: ${e.message}. Check Wi-Fi and try again."
-                    downloadButton.isEnabled = true
-                    downloadButton.visibility = View.VISIBLE
-                }
-            }
-        }.start()
-    }
-
-    private fun loadModel() {
-        modelText.text = "Speech model: loading…"
-        downloadButton.visibility = View.GONE
-        Thread {
-            val started = System.currentTimeMillis()
-            val err = NativeCore.loadModel(models.modelFile.absolutePath, WHISPER_THREADS)
-            val secs = (System.currentTimeMillis() - started) / 1000.0
-            main.post {
-                if (err.isEmpty()) {
-                    showModelReady()
-                    log("Speech model loaded in ${"%.1f".format(secs)}s")
-                } else {
-                    modelText.text = "Speech model failed to load: $err"
-                    models.modelFile.delete()
-                    downloadButton.isEnabled = true
-                    downloadButton.visibility = View.VISIBLE
-                }
-            }
-        }.start()
-    }
-
-    private fun updateListenText(speaking: Boolean) {
-        listenText.text = when {
-            !micRunning -> ""
-            !NativeCore.isModelLoaded() -> "Mic on (speech model not ready yet)"
-            muted.get() -> "🔊 Speaking translation…"
-            speaking -> "🎙️ Hearing speech…"
-            busyTranscribing.get() > 0 -> "⏳ Translating…"
-            else -> "👂 Listening…"
-        }
-    }
-
-    private fun transcribeAsync(phrase: FloatArray) {
-        busyTranscribing.incrementAndGet()
-        main.post { updateListenText(NativeCore.vadIsSpeaking()) }
-        sttWorker.execute {
+    private fun handlePhraseAsync(phrase: FloatArray) {
+        busy.incrementAndGet()
+        main.post { updateStatus() }
+        worker.execute {
             try {
                 runPipeline(phrase)
             } catch (e: Exception) {
                 log("Error: ${e.message}")
             } finally {
-                busyTranscribing.decrementAndGet()
-                main.post { updateListenText(NativeCore.vadIsSpeaking()) }
+                busy.decrementAndGet()
+                main.post { updateStatus() }
             }
         }
     }
 
-    /** Heard phrase -> text -> translation -> voice in the right ear. Runs on sttWorker. */
     private fun runPipeline(phrase: FloatArray) {
         val started = System.currentTimeMillis()
         val result = NativeCore.transcribe(phrase)
@@ -392,53 +615,75 @@ class MainActivity : Activity() {
         val tab = result.indexOf('\t')
         val lang = if (tab > 0) result.substring(0, tab) else "err"
         val words = if (tab > 0) result.substring(tab + 1) else result
-        if (lang == "err") {
-            addEntry("⚠️ $words")
-            return
-        }
-        val heardFlag = if (lang == "es") "🇪🇸" else "🇺🇸"
-        if (!translator.ready) {
-            addEntry("$heardFlag $words\n    (translation not ready yet)")
-            return
-        }
+        if (lang == "err") { log("Speech error: $words"); return }
 
-        val translated = translator.translate(words, lang)
+        val entry = Entry(lang, words)
+        if (!translator.ready) {
+            entry.translation(words)
+            entry.footer("⚠️ Translation packs not ready yet", warn)
+            return
+        }
         val target = if (lang == "es") "en" else "es"
-        val targetFlag = if (target == "es") "🇪🇸" else "🇺🇸"
+        val translated = translator.translate(words, lang)
+        entry.translation((if (target == "es") "🇪🇸 " else "🇺🇸 ") + translated)
+
         val ear = if (target == "es") spanishEar else englishEar
         val earName = if (ear == NativeCore.LEFT) "left" else "right"
-
-        val wav = if (speakerReady) speaker?.synthesize(translated, target) else null
-        val ready = (System.currentTimeMillis() - started) / 1000.0
-        val timing = "${"%.1f".format(ready)}s"
-        if (wav == null) {
-            addEntry("$heardFlag $words\n→ $targetFlag $translated\n    (no voice available — text only, $timing)")
+        val sp = speaker
+        if (!speakerReady || sp == null) {
+            entry.footer("⚠️ No voice: the phone's voices aren't ready", warn)
             return
         }
-        addEntry("$heardFlag $words\n→ $targetFlag $translated\n    ($earName ear, ready in $timing)")
-        playVoice(wav, ear)
+        val secs = "%.1f".format((System.currentTimeMillis() - started) / 1000.0)
+        entry.footer("🔊 Playing in $earName earbud · ready in ${secs}s")
+        val how = speak(sp, translated, target, ear)
+        if (how == null) {
+            entry.footer("⚠️ No voice: ${sp.lastError}", warn)
+            log("Voice failed: ${sp.lastError}")
+        } else {
+            entry.footer("🔊 Played in $earName earbud · ready in ${secs}s$how")
+        }
     }
 
-    private fun addEntry(entry: String) {
-        main.post { transcriptText.text = "$entry\n\n" + transcriptText.text }
+    /**
+     * Speaks [text] into one ear. Returns null on failure, otherwise "" (main
+     * path) or a note about the backup path that was used.
+     */
+    private fun speak(sp: Speaker, text: String, lang: String, ear: Int): String? {
+        muted.set(true)
+        main.post { updateStatus() }
+        try {
+            val wav = sp.synthesize(text, lang)
+            if (wav != null && playWav(wav, ear)) return ""
+            log("Main voice path failed (${sp.lastError}); using backup")
+            val pan = if (ear == NativeCore.LEFT) -1f else 1f
+            return if (sp.speakPanned(text, lang, pan)) " · backup voice" else null
+        } finally {
+            Thread.sleep(250) // let the room go quiet before listening again
+            muted.set(false)
+            main.post { updateStatus() }
+        }
     }
 
-    /** Plays TTS audio in one ear, muting the mic meanwhile. Blocks until done. */
-    private fun playVoice(wav: ByteArray, ear: Int) {
+    /** Plays TTS WAV audio in one ear. Blocking. */
+    private fun playWav(wav: ByteArray, ear: Int): Boolean {
         val rate = NativeCore.wavSampleRate(wav)
         val pcm = NativeCore.wavToStereo(wav, ear)
-        if (rate <= 0 || pcm == null || pcm.isEmpty()) {
-            log("Could not read the voice audio")
-            return
-        }
-        muted.set(true)
-        main.post { updateListenText(false) }
-        try {
+        if (rate <= 0 || pcm == null || pcm.isEmpty()) return false
+        return playStereo(pcm, rate, AudioAttributes.CONTENT_TYPE_SPEECH) != null
+    }
+
+    /** Result of a successful playback; [device] may be null if Android didn't report it. */
+    private class Played(val device: AudioDeviceInfo?)
+
+    /** Plays interleaved stereo PCM16. Blocking. Returns null on failure. */
+    private fun playStereo(pcm: ShortArray, rate: Int, contentType: Int): Played? {
+        return try {
             val track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setContentType(contentType)
                         .build()
                 )
                 .setAudioFormat(
@@ -451,145 +696,99 @@ class MainActivity : Activity() {
                 .setTransferMode(AudioTrack.MODE_STATIC)
                 .setBufferSizeInBytes(pcm.size * 2)
                 .build()
-            track.write(pcm, 0, pcm.size)
+            if (track.write(pcm, 0, pcm.size) <= 0) {
+                track.release()
+                return null
+            }
             track.play()
+            Thread.sleep(150)
+            val routed = track.routedDevice
             val millis = (pcm.size / 2) * 1000L / rate
-            Thread.sleep(millis + 150)
+            Thread.sleep((millis - 150).coerceAtLeast(0) + 120)
             track.stop()
             track.release()
-            Thread.sleep(250) // let the room go quiet before listening again
-        } finally {
-            muted.set(false)
-            main.post { updateListenText(NativeCore.vadIsSpeaking()) }
+            Played(routed)
+        } catch (e: Exception) {
+            log("Playback error: ${e.message}")
+            null
         }
     }
 
-    // ---------- Translation + voices setup ----------
+    // =====================================================================
+    // Tools
+    // =====================================================================
 
-    private fun prepareTranslation() {
-        translateStatus = "Translation: downloading English/Spanish packs (one time)…"
-        updateSetupText()
-        Thread {
-            translateStatus = try {
-                translator.prepare()
-                "Translation: ready ✅ (offline)"
-            } catch (e: Exception) {
-                "Translation: setup failed (${e.message}). Check internet and reopen the app."
-            }
-            main.post { updateSetupText() }
-        }.start()
-    }
-
-    private fun prepareVoices() {
-        speaker = Speaker(this) { ok ->
-            main.post {
-                val sp = speaker
-                if (!ok || sp == null) {
-                    voiceStatus = "Voices: text-to-speech isn't available on this phone."
-                } else {
-                    speakerReady = true
-                    val en = sp.hasEnglish()
-                    val es = sp.hasSpanish()
-                    voiceStatus = "Voices: English ${if (en) "✅" else "❌"}  Spanish ${if (es) "✅" else "❌"}"
-                    voicesButton.visibility = if (en && es) View.GONE else View.VISIBLE
-                }
-                updateSetupText()
-            }
-        }
-    }
-
-    private fun updateSetupText() {
-        setupText.text = "$translateStatus\n$voiceStatus"
-    }
-
-    private fun openVoiceSettings() {
-        val intents = listOf(
-            Intent("com.android.settings.TTS_SETTINGS"),
-            Intent(android.speech.tts.TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA),
-        )
-        for (i in intents) {
-            try {
-                startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
-                return
-            } catch (e: Exception) {
-            }
-        }
-        log("Open Settings → General management → Text-to-speech to add a Spanish voice.")
-    }
-
-    private fun swapEars() {
-        spanishEar = englishEar
-        updateEarButton()
-    }
-
-    private fun updateEarButton() {
-        val es = if (spanishEar == NativeCore.LEFT) "LEFT" else "RIGHT"
-        val en = if (spanishEar == NativeCore.LEFT) "RIGHT" else "LEFT"
-        earButton.text = "🇪🇸 Spanish → $es ear  ·  🇺🇸 English → $en ear  (tap to swap)"
-    }
-
-    // ---------- Beeps ----------
-
-    /** Plays a beep in one ear and blocks until it finishes. Returns the device it played on. */
-    private fun playBlocking(ear: Int): AudioDeviceInfo? {
-        val pcm = NativeCore.generateTone(if (ear == NativeCore.LEFT) 660 else 990, 700, playRate, ear)
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(playRate)
-                    .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                    .build()
-            )
-            .setTransferMode(AudioTrack.MODE_STATIC)
-            .setBufferSizeInBytes(pcm.size * 2)
-            .build()
-        track.write(pcm, 0, pcm.size)
-        track.play()
-        Thread.sleep(200)
-        val routed = track.routedDevice
-        Thread.sleep(650)
-        track.stop()
-        track.release()
-        log("${if (ear == NativeCore.LEFT) "LEFT" else "RIGHT"} beep played on: ${describe(routed)}")
-        return routed
-    }
-
-    private fun playAsync(ear: Int) {
-        Thread { playBlocking(ear) }.start()
-    }
-
-    private fun runFullTest() {
-        if (!micRunning) {
-            verdictText.text = "Tap Start mic first — the test must run with the mic on, like the real app."
+    private fun testVoices() {
+        val sp = speaker
+        if (!speakerReady || sp == null) {
+            verdictText.text = "Voices aren't ready yet."
             return
         }
-        verdictText.text = "Listening test running…"
-        Thread {
-            val left = playBlocking(NativeCore.LEFT)
-            Thread.sleep(700)
-            val right = playBlocking(NativeCore.RIGHT)
+        verdictText.text = "Playing a Spanish test in the Spanish ear, then English in the English ear…"
+        worker.execute {
+            val es = speak(sp, "Hola, ¿me escuchas bien?", "es", spanishEar)
+            val esErr = sp.lastError
+            Thread.sleep(400)
+            val en = speak(sp, "Hello, can you hear me?", "en", englishEar)
+            val enErr = sp.lastError
+            main.post {
+                verdictText.text =
+                    "Spanish voice: ${if (es != null) "✅ played$es" else "❌ $esErr"}\n" +
+                    "English voice: ${if (en != null) "✅ played$en" else "❌ $enErr"}"
+            }
+        }
+    }
+
+    private fun runBeepTest() {
+        if (!micRunning) {
+            verdictText.text = "Tap START first — the beep test runs with the mic on, like real use."
+            return
+        }
+        verdictText.text = "Low beep LEFT, then high beep RIGHT…"
+        worker.execute {
+            muted.set(true)
+            val left = playStereo(NativeCore.generateTone(660, 700, playRate, NativeCore.LEFT), playRate,
+                AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            Thread.sleep(500)
+            val right = playStereo(NativeCore.generateTone(990, 700, playRate, NativeCore.RIGHT), playRate,
+                AudioAttributes.CONTENT_TYPE_SONIFICATION)
+            muted.set(false)
             val mic = recorder?.routedDevice
             val verdict = when {
-                isStereoBluetooth(left) && isStereoBluetooth(right) &&
+                isStereoBluetooth(left?.device) && isStereoBluetooth(right?.device) &&
                     mic?.type == AudioDeviceInfo.TYPE_BUILTIN_MIC ->
-                    "✅ PASS (tech check): earbuds stayed in stereo with the phone mic on.\n" +
-                        "Now confirm by ear: low beep in LEFT only, high beep in RIGHT only?"
-                left?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO ->
-                    "❌ Earbuds switched to mono call mode. Send me this screen."
-                left?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER ->
-                    "⚠️ Sound went to the phone speaker. Connect your AirPods and run again."
-                else ->
-                    "⚠️ Unclear result. Send me a screenshot of the log below."
+                    "✅ Earbuds in stereo with the phone mic on. Low beep should be LEFT only, high beep RIGHT only."
+                left == null || right == null -> "❌ Beep playback failed — see log below."
+                left.device?.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "❌ Earbuds switched to mono call mode."
+                left.device?.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "⚠️ Played on the phone speaker — connect your earbuds."
+                else -> "⚠️ Unclear: played on ${describe(left.device)}"
             }
             main.post { verdictText.text = verdict }
-        }.start()
+        }
+    }
+
+    private fun describe(d: AudioDeviceInfo?): String {
+        if (d == null) return "unknown"
+        val kind = when (d.type) {
+            AudioDeviceInfo.TYPE_BUILTIN_MIC -> "phone mic"
+            AudioDeviceInfo.TYPE_BUILTIN_SPEAKER -> "phone speaker"
+            AudioDeviceInfo.TYPE_BUILTIN_EARPIECE -> "phone earpiece"
+            AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> "Bluetooth stereo"
+            AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> "Bluetooth call mode (mono)"
+            AudioDeviceInfo.TYPE_BLE_HEADSET -> "Bluetooth LE audio"
+            AudioDeviceInfo.TYPE_WIRED_HEADPHONES, AudioDeviceInfo.TYPE_WIRED_HEADSET -> "wired headphones"
+            AudioDeviceInfo.TYPE_USB_HEADSET -> "USB headset"
+            else -> "type ${d.type}"
+        }
+        val name = d.productName?.toString().orEmpty()
+        return if (name.isBlank()) kind else "$kind — $name"
+    }
+
+    private fun refreshDevices() {
+        val outs = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS).filter { isStereoBluetooth(it) }
+        devicesText.text = if (outs.isEmpty()) "Earbuds: not connected"
+        else "Earbuds: " + outs.joinToString("; ") { describe(it) }
+        refreshWarnings()
     }
 
     companion object {

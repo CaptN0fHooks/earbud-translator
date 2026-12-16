@@ -21,7 +21,7 @@ Real-time English ↔ Spanish translator for Android. You keep one earbud, hand 
 | 2 | Ear test: mic on, beep LEFT then RIGHT, route check | ✅ passed on S26+ with AirPods 4 |
 | 3 | Whisper speech-to-text in Rust, auto English/Spanish detection | ✅ ~0.2 s per phrase on S26+ |
 | 4 | Offline translation (ML Kit) + voice playback per ear | 🔧 built, needs on-phone check |
-| 5 | Settings (which ear = which language), polish, icon | ⏳ |
+| 5 | Friendlier UI: big Start button, earbud cards, conversation bubbles, setup checklist | 🔧 in progress |
 
 ## Build locally (WSL, optional)
 

@@ -11,7 +11,10 @@ const END_SILENCE_FRAMES: usize = 35; // 700 ms pause ends a phrase
 const PRE_ROLL_FRAMES: usize = 15; // keep 300 ms before speech started
 const MIN_SPEECH_FRAMES: usize = 15; // ignore blips under 300 ms
 const MAX_FRAMES: usize = 50 * 12; // force a cut at 12 s
-const MIN_THRESHOLD: f32 = 0.012;
+const MIN_START_LEVEL: f32 = 0.010;
+const MIN_END_LEVEL: f32 = 0.008;
+const NOISE_WINDOW_FRAMES: usize = 250; // last 5 s of levels
+const CALIBRATION_FRAMES: usize = 15; // listen 300 ms before detecting anything
 
 pub struct Segmenter {
     pending: Vec<i16>,
@@ -22,6 +25,8 @@ pub struct Segmenter {
     silent_run: usize,
     voiced_total: usize,
     frames_in_speech: usize,
+    /// Recent frame levels. The quietest ones tell us how loud the room is.
+    levels: std::collections::VecDeque<f32>,
     noise_floor: f32,
 }
 
@@ -42,7 +47,8 @@ impl Segmenter {
             silent_run: 0,
             voiced_total: 0,
             frames_in_speech: 0,
-            noise_floor: 0.005,
+            levels: std::collections::VecDeque::with_capacity(NOISE_WINDOW_FRAMES + 1),
+            noise_floor: 0.0,
         }
     }
 
@@ -50,8 +56,28 @@ impl Segmenter {
         self.in_speech
     }
 
-    fn threshold(&self) -> f32 {
-        (self.noise_floor * 3.0).max(MIN_THRESHOLD)
+    /// Level that counts as someone starting to talk.
+    fn start_threshold(&self) -> f32 {
+        (self.noise_floor * 3.0).max(MIN_START_LEVEL)
+    }
+
+    /// Level below which a frame counts as a pause (lower than start, so
+    /// soft word endings don't cut a phrase short).
+    fn end_threshold(&self) -> f32 {
+        (self.noise_floor * 2.0).max(MIN_END_LEVEL)
+    }
+
+    /// Room noise = 10th percentile of the last few seconds of levels.
+    /// Even during speech there are tiny gaps between words, so this keeps
+    /// tracking the room instead of getting stuck.
+    fn update_noise_floor(&mut self, level: f32) {
+        self.levels.push_back(level);
+        if self.levels.len() > NOISE_WINDOW_FRAMES {
+            self.levels.pop_front();
+        }
+        let mut sorted: Vec<f32> = self.levels.iter().copied().collect();
+        sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        self.noise_floor = sorted[sorted.len() / 10];
     }
 
     /// Push audio. Returns a finished phrase (f32, -1..1) when one completes.
@@ -69,13 +95,13 @@ impl Segmenter {
 
     fn process_frame(&mut self, frame: Vec<i16>) -> Option<Vec<f32>> {
         let level = crate::audio::rms_level(&frame);
-        let voiced = level > self.threshold();
+        self.update_noise_floor(level);
+        if self.levels.len() < CALIBRATION_FRAMES {
+            return None;
+        }
 
         if !self.in_speech {
-            // Track background noise only while nobody is talking.
-            if !voiced {
-                self.noise_floor = self.noise_floor * 0.95 + level * 0.05;
-            }
+            let voiced = level > self.start_threshold();
             self.voiced_run = if voiced { self.voiced_run + 1 } else { 0 };
             self.pre_roll.push_back(frame);
             if self.pre_roll.len() > PRE_ROLL_FRAMES {
@@ -96,7 +122,7 @@ impl Segmenter {
 
         self.speech.extend_from_slice(&frame);
         self.frames_in_speech += 1;
-        if voiced {
+        if level > self.end_threshold() {
             self.silent_run = 0;
             self.voiced_total += 1;
         } else {
@@ -126,6 +152,8 @@ impl Segmenter {
     pub fn reset(&mut self) {
         self.pending.clear();
         self.speech.clear();
+        self.levels.clear();
+        self.noise_floor = 0.0;
         self.reset_state();
     }
 }
@@ -187,7 +215,8 @@ mod tests {
     #[test]
     fn two_phrases_are_split() {
         let mut s = Segmenter::new();
-        let mut pcm = voice(1000);
+        let mut pcm = silence(400);
+        pcm.extend(voice(1000));
         pcm.extend(silence(1000));
         pcm.extend(voice(800));
         pcm.extend(silence(1000));
@@ -203,10 +232,50 @@ mod tests {
         assert!(feed(&mut s, &pcm).is_empty());
     }
 
+    fn mix(a: &[i16], b: &[i16]) -> Vec<i16> {
+        a.iter().zip(b).map(|(&x, &y)| x.saturating_add(y)).collect()
+    }
+
+    #[test]
+    fn loud_room_still_detects_pauses() {
+        // Constant background noise well above the old fixed threshold.
+        let mut s = Segmenter::new();
+        let mut speech = silence(1000);
+        speech.extend(voice(1200));
+        speech.extend(silence(1200));
+        speech.extend(voice(1000));
+        speech.extend(silence(1200));
+        let room = noise(speech.len() * 1000 / SAMPLE_RATE, 1500);
+        let out = feed(&mut s, &mix(&speech, &room));
+        assert_eq!(out.len(), 2, "expected two phrases in a noisy room");
+        for p in &out {
+            let secs = p.len() as f32 / SAMPLE_RATE as f32;
+            assert!(secs < 3.0, "phrase too long: {secs}s");
+        }
+    }
+
+    #[test]
+    fn single_words_with_pauses_are_split() {
+        // "Hello. Goodbye. Welcome. Weather." with ~1 s pauses.
+        let mut s = Segmenter::new();
+        let mut pcm = silence(500);
+        for _ in 0..4 {
+            pcm.extend(voice(500));
+            pcm.extend(silence(1000));
+        }
+        assert_eq!(feed(&mut s, &pcm).len(), 4);
+    }
+
     #[test]
     fn long_speech_is_cut_at_max() {
+        // 20 s of non-stop talking (words with tiny 100 ms gaps).
         let mut s = Segmenter::new();
-        let out = feed(&mut s, &voice(20_000));
+        let mut pcm = silence(400);
+        for _ in 0..40 {
+            pcm.extend(voice(400));
+            pcm.extend(silence(100));
+        }
+        let out = feed(&mut s, &pcm);
         assert!(!out.is_empty());
         assert!(out[0].len() <= MAX_FRAMES * FRAME);
     }

@@ -9,14 +9,21 @@ import java.net.URL
 class ModelManager(context: Context) {
 
     companion object {
-        // Multilingual "base" model (English + Spanish), ~148 MB.
-        const val MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-base.bin"
-        const val MODEL_NAME = "ggml-base.bin"
+        // Multilingual "small" model, compressed (q5_1), ~190 MB. Much better
+        // Spanish than "base" and still fast on the S26+.
+        const val MODEL_URL = "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small-q5_1.bin"
+        const val MODEL_NAME = "ggml-small-q5_1.bin"
+        // Older models from earlier builds, deleted to free space.
+        private val OLD_MODELS = listOf("ggml-base.bin", "ggml-base.bin.part")
         private const val MIN_VALID_BYTES = 100L * 1024 * 1024
     }
 
     val modelFile = File(context.filesDir, MODEL_NAME)
     private val partFile = File(context.filesDir, "$MODEL_NAME.part")
+
+    init {
+        OLD_MODELS.forEach { File(context.filesDir, it).delete() }
+    }
 
     fun isDownloaded() = modelFile.exists() && modelFile.length() >= MIN_VALID_BYTES
 

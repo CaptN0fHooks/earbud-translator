@@ -32,4 +32,10 @@ object NativeCore {
 
     /** "en\ttext", "es\ttext", "" (nothing said) or "err\tmessage". */
     @JvmStatic external fun transcribe(pcm16k: FloatArray): String
+
+    /** Sample rate of a 16-bit WAV, or 0 if it can't be read. */
+    @JvmStatic external fun wavSampleRate(wav: ByteArray): Int
+
+    /** WAV voice as interleaved stereo, only in the chosen ear. Null if unreadable. */
+    @JvmStatic external fun wavToStereo(wav: ByteArray, channel: Int): ShortArray?
 }

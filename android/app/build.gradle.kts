@@ -39,3 +39,8 @@ android {
     }
     kotlinOptions { jvmTarget = "17" }
 }
+
+dependencies {
+    // Google ML Kit on-device translation (free, offline after a one-time download)
+    implementation("com.google.mlkit:translate:17.0.3")
+}

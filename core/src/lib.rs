@@ -7,10 +7,11 @@
 pub mod audio;
 pub mod stt;
 pub mod vad;
+pub mod wav;
 
 use std::sync::{LazyLock, Mutex};
 
-use jni::objects::{JClass, JFloatArray, JShortArray, JString};
+use jni::objects::{JByteArray, JClass, JFloatArray, JShortArray, JString};
 use jni::sys::{jboolean, jfloat, jfloatArray, jint, jshortArray, jstring, JNI_FALSE, JNI_TRUE};
 use jni::JNIEnv;
 
@@ -172,4 +173,37 @@ pub extern "system" fn Java_com_captn0fhooks_earbudtranslator_NativeCore_rmsLeve
     samples: JShortArray<'local>,
 ) -> jfloat {
     audio::rms_level(&read_shorts(&env, &samples))
+}
+
+fn read_bytes(env: &JNIEnv, arr: &JByteArray) -> Vec<u8> {
+    env.convert_byte_array(arr).unwrap_or_default()
+}
+
+/// Kotlin: `NativeCore.wavSampleRate(wav: ByteArray): Int` — 0 if the WAV can't be read.
+#[no_mangle]
+pub extern "system" fn Java_com_captn0fhooks_earbudtranslator_NativeCore_wavSampleRate<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    wav: JByteArray<'local>,
+) -> jint {
+    wav::parse(&read_bytes(&env, &wav)).map(|w| w.sample_rate as jint).unwrap_or(0)
+}
+
+/// Kotlin: `NativeCore.wavToStereo(wav: ByteArray, channel: Int): ShortArray?`
+/// Voice placed only in the chosen ear (0 = left, 1 = right, 2 = both).
+#[no_mangle]
+pub extern "system" fn Java_com_captn0fhooks_earbudtranslator_NativeCore_wavToStereo<'local>(
+    env: JNIEnv<'local>,
+    _class: JClass<'local>,
+    wav: JByteArray<'local>,
+    channel: jint,
+) -> jshortArray {
+    let Ok(parsed) = wav::parse(&read_bytes(&env, &wav)) else {
+        return std::ptr::null_mut();
+    };
+    let pcm = wav::pan_to_stereo(&parsed.mono, audio::Ear::from_code(channel));
+    match env.new_short_array(pcm.len() as i32) {
+        Ok(arr) if env.set_short_array_region(&arr, 0, &pcm).is_ok() => arr.into_raw(),
+        _ => std::ptr::null_mut(),
+    }
 }

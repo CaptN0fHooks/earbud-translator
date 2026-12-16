@@ -3,6 +3,7 @@ package com.captn0fhooks.earbudtranslator
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.media.AudioAttributes
@@ -25,11 +26,13 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Step 3: Speech test — hears a phrase, detects English vs Spanish, shows the words.
- * Step 2 (kept below): Ear test — phone mic on, earbuds stay stereo, beep per ear.
+ * Translator: hears a phrase, detects English vs Spanish, translates it, and speaks
+ * the translation into one earbud (Spanish -> the other person's ear, English -> yours).
+ * Ear test (kept below): phone mic on, earbuds stay stereo, beep per ear.
  */
 class MainActivity : Activity() {
 
@@ -43,6 +46,23 @@ class MainActivity : Activity() {
     private lateinit var downloadButton: Button
     private lateinit var listenText: TextView
     private lateinit var transcriptText: TextView
+    private lateinit var setupText: TextView
+    private lateinit var voicesButton: Button
+    private lateinit var earButton: Button
+
+    private val translator = Translator()
+    private var speaker: Speaker? = null
+    @Volatile private var speakerReady = false
+    private var translateStatus = "Translation: preparing…"
+    private var voiceStatus = "Voices: checking…"
+
+    /** True while a translation is playing, so the mic doesn't translate it again. */
+    private val muted = AtomicBoolean(false)
+    private val prefs by lazy { getSharedPreferences("settings", MODE_PRIVATE) }
+    private var spanishEar: Int
+        get() = prefs.getInt("spanish_ear", NativeCore.LEFT)
+        set(v) { prefs.edit().putInt("spanish_ear", v).apply() }
+    private val englishEar get() = if (spanishEar == NativeCore.LEFT) NativeCore.RIGHT else NativeCore.LEFT
 
     private lateinit var models: ModelManager
     private val sttWorker = Executors.newSingleThreadExecutor()
@@ -77,6 +97,8 @@ class MainActivity : Activity() {
         }
         refreshDevices()
         audioManager.registerAudioDeviceCallback(deviceCallback, main)
+        prepareTranslation()
+        prepareVoices()
     }
 
     override fun onStop() {
@@ -87,6 +109,8 @@ class MainActivity : Activity() {
     override fun onDestroy() {
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
         sttWorker.shutdownNow()
+        translator.close()
+        speaker?.shutdown()
         super.onDestroy()
     }
 
@@ -110,12 +134,18 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
-        col.addView(text(24f, bold = true).apply { text = "Speech Test" })
+        col.addView(text(24f, bold = true).apply { text = "Translator" })
         col.addView(text(15f).apply {
-            text = "Tap Start mic, then speak a sentence in English or Spanish and pause. " +
-                "The words appear below with the detected language."
+            text = "Give the other person the earbud marked for Spanish. Tap Start mic and talk " +
+                "normally, pausing between sentences. Each of you hears the other in your own language."
         })
+        earButton = button("") { swapEars() }.also { col.addView(it) }
+        updateEarButton()
         modelText = text(14f).also { col.addView(it) }
+        setupText = text(14f).also { col.addView(it) }
+        voicesButton = button("Install Spanish voice") { openVoiceSettings() }.apply {
+            visibility = View.GONE
+        }.also { col.addView(it) }
         downloadButton = button("Download speech model") { downloadModel() }.apply {
             visibility = View.GONE
         }.also { col.addView(it) }
@@ -229,6 +259,7 @@ class MainActivity : Activity() {
         val buf = ShortArray(1024)
         micThread = Thread {
             var wasSpeaking = false
+            var needsReset = false
             while (micRunning) {
                 val n = rec.read(buf, 0, buf.size)
                 if (n <= 0) continue
@@ -237,6 +268,15 @@ class MainActivity : Activity() {
                 main.post { micBar.progress = (level * 400).toInt().coerceIn(0, 100) }
 
                 if (!NativeCore.isModelLoaded()) continue
+                if (muted.get()) {
+                    // Our own translation is playing: don't listen to it.
+                    needsReset = true
+                    continue
+                }
+                if (needsReset) {
+                    NativeCore.vadReset()
+                    needsReset = false
+                }
                 val phrase = NativeCore.vadPush(chunk)
                 val speaking = NativeCore.vadIsSpeaking()
                 if (speaking != wasSpeaking) {
@@ -322,8 +362,9 @@ class MainActivity : Activity() {
         listenText.text = when {
             !micRunning -> ""
             !NativeCore.isModelLoaded() -> "Mic on (speech model not ready yet)"
+            muted.get() -> "🔊 Speaking translation…"
             speaking -> "🎙️ Hearing speech…"
-            busyTranscribing.get() > 0 -> "⏳ Transcribing…"
+            busyTranscribing.get() > 0 -> "⏳ Translating…"
             else -> "👂 Listening…"
         }
     }
@@ -331,27 +372,160 @@ class MainActivity : Activity() {
     private fun transcribeAsync(phrase: FloatArray) {
         busyTranscribing.incrementAndGet()
         main.post { updateListenText(NativeCore.vadIsSpeaking()) }
-        val audioSecs = phrase.size / micRate.toDouble()
         sttWorker.execute {
-            val started = System.currentTimeMillis()
-            val result = NativeCore.transcribe(phrase)
-            val took = (System.currentTimeMillis() - started) / 1000.0
-            busyTranscribing.decrementAndGet()
-            main.post {
-                updateListenText(NativeCore.vadIsSpeaking())
-                if (result.isEmpty()) return@post
-                val tab = result.indexOf('\t')
-                val lang = if (tab > 0) result.substring(0, tab) else "?"
-                val words = if (tab > 0) result.substring(tab + 1) else result
-                val line = when (lang) {
-                    "en" -> "🇺🇸 EN  $words"
-                    "es" -> "🇪🇸 ES  $words"
-                    else -> "⚠️ $words"
-                }
-                val timing = "    (${"%.1f".format(audioSecs)}s of speech, processed in ${"%.1f".format(took)}s)"
-                transcriptText.text = "$line\n$timing\n\n" + transcriptText.text
+            try {
+                runPipeline(phrase)
+            } catch (e: Exception) {
+                log("Error: ${e.message}")
+            } finally {
+                busyTranscribing.decrementAndGet()
+                main.post { updateListenText(NativeCore.vadIsSpeaking()) }
             }
         }
+    }
+
+    /** Heard phrase -> text -> translation -> voice in the right ear. Runs on sttWorker. */
+    private fun runPipeline(phrase: FloatArray) {
+        val started = System.currentTimeMillis()
+        val result = NativeCore.transcribe(phrase)
+        if (result.isEmpty()) return
+        val tab = result.indexOf('\t')
+        val lang = if (tab > 0) result.substring(0, tab) else "err"
+        val words = if (tab > 0) result.substring(tab + 1) else result
+        if (lang == "err") {
+            addEntry("⚠️ $words")
+            return
+        }
+        val heardFlag = if (lang == "es") "🇪🇸" else "🇺🇸"
+        if (!translator.ready) {
+            addEntry("$heardFlag $words\n    (translation not ready yet)")
+            return
+        }
+
+        val translated = translator.translate(words, lang)
+        val target = if (lang == "es") "en" else "es"
+        val targetFlag = if (target == "es") "🇪🇸" else "🇺🇸"
+        val ear = if (target == "es") spanishEar else englishEar
+        val earName = if (ear == NativeCore.LEFT) "left" else "right"
+
+        val wav = if (speakerReady) speaker?.synthesize(translated, target) else null
+        val ready = (System.currentTimeMillis() - started) / 1000.0
+        val timing = "${"%.1f".format(ready)}s"
+        if (wav == null) {
+            addEntry("$heardFlag $words\n→ $targetFlag $translated\n    (no voice available — text only, $timing)")
+            return
+        }
+        addEntry("$heardFlag $words\n→ $targetFlag $translated\n    ($earName ear, ready in $timing)")
+        playVoice(wav, ear)
+    }
+
+    private fun addEntry(entry: String) {
+        main.post { transcriptText.text = "$entry\n\n" + transcriptText.text }
+    }
+
+    /** Plays TTS audio in one ear, muting the mic meanwhile. Blocks until done. */
+    private fun playVoice(wav: ByteArray, ear: Int) {
+        val rate = NativeCore.wavSampleRate(wav)
+        val pcm = NativeCore.wavToStereo(wav, ear)
+        if (rate <= 0 || pcm == null || pcm.isEmpty()) {
+            log("Could not read the voice audio")
+            return
+        }
+        muted.set(true)
+        main.post { updateListenText(false) }
+        try {
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(rate)
+                        .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .build()
+                )
+                .setTransferMode(AudioTrack.MODE_STATIC)
+                .setBufferSizeInBytes(pcm.size * 2)
+                .build()
+            track.write(pcm, 0, pcm.size)
+            track.play()
+            val millis = (pcm.size / 2) * 1000L / rate
+            Thread.sleep(millis + 150)
+            track.stop()
+            track.release()
+            Thread.sleep(250) // let the room go quiet before listening again
+        } finally {
+            muted.set(false)
+            main.post { updateListenText(NativeCore.vadIsSpeaking()) }
+        }
+    }
+
+    // ---------- Translation + voices setup ----------
+
+    private fun prepareTranslation() {
+        translateStatus = "Translation: downloading English/Spanish packs (one time)…"
+        updateSetupText()
+        Thread {
+            translateStatus = try {
+                translator.prepare()
+                "Translation: ready ✅ (offline)"
+            } catch (e: Exception) {
+                "Translation: setup failed (${e.message}). Check internet and reopen the app."
+            }
+            main.post { updateSetupText() }
+        }.start()
+    }
+
+    private fun prepareVoices() {
+        speaker = Speaker(this) { ok ->
+            main.post {
+                val sp = speaker
+                if (!ok || sp == null) {
+                    voiceStatus = "Voices: text-to-speech isn't available on this phone."
+                } else {
+                    speakerReady = true
+                    val en = sp.hasEnglish()
+                    val es = sp.hasSpanish()
+                    voiceStatus = "Voices: English ${if (en) "✅" else "❌"}  Spanish ${if (es) "✅" else "❌"}"
+                    voicesButton.visibility = if (en && es) View.GONE else View.VISIBLE
+                }
+                updateSetupText()
+            }
+        }
+    }
+
+    private fun updateSetupText() {
+        setupText.text = "$translateStatus\n$voiceStatus"
+    }
+
+    private fun openVoiceSettings() {
+        val intents = listOf(
+            Intent("com.android.settings.TTS_SETTINGS"),
+            Intent(android.speech.tts.TextToSpeech.Engine.ACTION_INSTALL_TTS_DATA),
+        )
+        for (i in intents) {
+            try {
+                startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                return
+            } catch (e: Exception) {
+            }
+        }
+        log("Open Settings → General management → Text-to-speech to add a Spanish voice.")
+    }
+
+    private fun swapEars() {
+        spanishEar = englishEar
+        updateEarButton()
+    }
+
+    private fun updateEarButton() {
+        val es = if (spanishEar == NativeCore.LEFT) "LEFT" else "RIGHT"
+        val en = if (spanishEar == NativeCore.LEFT) "RIGHT" else "LEFT"
+        earButton.text = "🇪🇸 Spanish → $es ear  ·  🇺🇸 English → $en ear  (tap to swap)"
     }
 
     // ---------- Beeps ----------

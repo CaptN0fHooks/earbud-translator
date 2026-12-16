@@ -30,6 +30,8 @@ jobs:
 
       - name: Rust tests
         working-directory: core
+        env:
+          WHISPER_DONT_GENERATE_BINDINGS: "1"
         run: cargo test
 
       - name: Install cargo-ndk
@@ -40,7 +42,13 @@ jobs:
         run: |
           # The GitHub Ubuntu runner ships with the Android SDK + NDK preinstalled.
           export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
-          cargo ndk -t arm64-v8a -P 26 -o ../android/app/src/main/jniLibs build --release
+          # whisper.cpp is built with CMake through our NDK toolchain wrapper.
+          export CMAKE_TOOLCHAIN_FILE="$PWD/cmake/android.toolchain.cmake"
+          export WHISPER_DONT_GENERATE_BINDINGS=1
+          # Snapdragon in the S26+ supports these; they make Whisper much faster.
+          export GGML_CPU_ARM_ARCH="armv8.2-a+dotprod+fp16"
+          cargo ndk -t arm64-v8a -P 26 --link-libcxx-shared \
+            -o ../android/app/src/main/jniLibs build --release
           ls -la ../android/app/src/main/jniLibs/arm64-v8a
 
       - uses: gradle/actions/setup-gradle@v4

@@ -9,6 +9,7 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 jni = "0.21"
+whisper-rs = "0.16.0"
 
 [profile.release]
 opt-level = 3

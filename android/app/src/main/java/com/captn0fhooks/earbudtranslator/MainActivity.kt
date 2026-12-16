@@ -24,11 +24,12 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Step 2: Ear test.
- * Proves the phone mic can stay on while the earbuds stay in stereo (A2DP),
- * and that a sound can be sent to only the left or only the right earbud.
+ * Step 3: Speech test — hears a phrase, detects English vs Spanish, shows the words.
+ * Step 2 (kept below): Ear test — phone mic on, earbuds stay stereo, beep per ear.
  */
 class MainActivity : Activity() {
 
@@ -38,9 +39,18 @@ class MainActivity : Activity() {
     private lateinit var micBar: ProgressBar
     private lateinit var verdictText: TextView
     private lateinit var logText: TextView
+    private lateinit var modelText: TextView
+    private lateinit var downloadButton: Button
+    private lateinit var listenText: TextView
+    private lateinit var transcriptText: TextView
+
+    private lateinit var models: ModelManager
+    private val sttWorker = Executors.newSingleThreadExecutor()
+    private val busyTranscribing = AtomicInteger(0)
 
     private val main = Handler(Looper.getMainLooper())
-    private val sampleRate = 48_000
+    private val playRate = 48_000 // beeps / speech output
+    private val micRate = 16_000 // what Whisper expects
 
     @Volatile private var micRunning = false
     private var recorder: AudioRecord? = null
@@ -54,8 +64,17 @@ class MainActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         audioManager = getSystemService(AudioManager::class.java)
+        models = ModelManager(this)
         setContentView(buildUi())
         log("Loaded ${NativeCore.version()}")
+        if (NativeCore.isModelLoaded()) {
+            showModelReady()
+        } else if (models.isDownloaded()) {
+            loadModel()
+        } else {
+            modelText.text = "Speech model: not downloaded yet (≈148 MB, one time — use Wi-Fi)."
+            downloadButton.visibility = View.VISIBLE
+        }
         refreshDevices()
         audioManager.registerAudioDeviceCallback(deviceCallback, main)
     }
@@ -67,6 +86,7 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         audioManager.unregisterAudioDeviceCallback(deviceCallback)
+        sttWorker.shutdownNow()
         super.onDestroy()
     }
 
@@ -90,15 +110,30 @@ class MainActivity : Activity() {
             setOnClickListener { onClick() }
         }
 
-        col.addView(text(24f, bold = true).apply { text = "Earbud Translator — Ear Test" })
+        col.addView(text(24f, bold = true).apply { text = "Speech Test" })
         col.addView(text(15f).apply {
-            text = "1. Put in both AirPods.\n2. Tap Start mic.\n3. Tap Run full test and listen: " +
-                "first beep LEFT ear only, then RIGHT ear only."
+            text = "Tap Start mic, then speak a sentence in English or Spanish and pause. " +
+                "The words appear below with the detected language."
         })
-        devicesText = text(14f).also { col.addView(it) }
+        modelText = text(14f).also { col.addView(it) }
+        downloadButton = button("Download speech model") { downloadModel() }.apply {
+            visibility = View.GONE
+        }.also { col.addView(it) }
         micButton = button("Start mic") { if (micRunning) stopMic() else startMic() }.also { col.addView(it) }
         micBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
             .also { col.addView(it) }
+        listenText = text(15f, bold = true).also { col.addView(it) }
+        transcriptText = text(18f).also { col.addView(it) }
+
+        col.addView(text(22f, bold = true).apply {
+            text = "Ear Test"
+            setPadding(0, dp(28), 0, dp(6))
+        })
+        col.addView(text(15f).apply {
+            text = "With both AirPods in and the mic on, tap Run full test: " +
+                "low beep LEFT ear only, then high beep RIGHT ear only."
+        })
+        devicesText = text(14f).also { col.addView(it) }
         col.addView(button("Run full test") { runFullTest() })
         col.addView(button("Beep LEFT") { playAsync(NativeCore.LEFT) })
         col.addView(button("Beep RIGHT") { playAsync(NativeCore.RIGHT) })
@@ -170,10 +205,10 @@ class MainActivity : Activity() {
             return
         }
         val minBuf = AudioRecord.getMinBufferSize(
-            sampleRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            micRate, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
         )
         val rec = AudioRecord(
-            MediaRecorder.AudioSource.MIC, sampleRate,
+            MediaRecorder.AudioSource.VOICE_RECOGNITION, micRate,
             AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 4
         )
         if (rec.state != AudioRecord.STATE_INITIALIZED) {
@@ -188,14 +223,27 @@ class MainActivity : Activity() {
         micRunning = true
         micButton.text = "Stop mic"
 
-        val buf = ShortArray(minBuf)
+        NativeCore.vadReset()
+        updateListenText(false)
+        // ~64 ms chunks keep the level bar and phrase detection responsive.
+        val buf = ShortArray(1024)
         micThread = Thread {
+            var wasSpeaking = false
             while (micRunning) {
                 val n = rec.read(buf, 0, buf.size)
-                if (n > 0) {
-                    val level = NativeCore.rmsLevel(if (n == buf.size) buf else buf.copyOf(n))
-                    main.post { micBar.progress = (level * 400).toInt().coerceIn(0, 100) }
+                if (n <= 0) continue
+                val chunk = if (n == buf.size) buf else buf.copyOf(n)
+                val level = NativeCore.rmsLevel(chunk)
+                main.post { micBar.progress = (level * 400).toInt().coerceIn(0, 100) }
+
+                if (!NativeCore.isModelLoaded()) continue
+                val phrase = NativeCore.vadPush(chunk)
+                val speaking = NativeCore.vadIsSpeaking()
+                if (speaking != wasSpeaking) {
+                    wasSpeaking = speaking
+                    main.post { updateListenText(speaking) }
                 }
+                if (phrase != null) transcribeAsync(phrase)
             }
         }.also { it.start() }
 
@@ -213,6 +261,7 @@ class MainActivity : Activity() {
         recorder = null
         if (::micButton.isInitialized) micButton.text = "Start mic"
         if (::micBar.isInitialized) micBar.progress = 0
+        if (::listenText.isInitialized) listenText.text = ""
     }
 
     override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
@@ -224,11 +273,92 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------- Speech (step 3) ----------
+
+    private fun showModelReady() {
+        modelText.text = "Speech model: ready ✅ (works offline)"
+        downloadButton.visibility = View.GONE
+    }
+
+    private fun downloadModel() {
+        downloadButton.isEnabled = false
+        modelText.text = "Downloading speech model… 0%"
+        Thread {
+            try {
+                models.download { pct -> main.post { modelText.text = "Downloading speech model… $pct%" } }
+                main.post { loadModel() }
+            } catch (e: Exception) {
+                main.post {
+                    modelText.text = "Download failed: ${e.message}. Check Wi-Fi and try again."
+                    downloadButton.isEnabled = true
+                    downloadButton.visibility = View.VISIBLE
+                }
+            }
+        }.start()
+    }
+
+    private fun loadModel() {
+        modelText.text = "Speech model: loading…"
+        downloadButton.visibility = View.GONE
+        Thread {
+            val started = System.currentTimeMillis()
+            val err = NativeCore.loadModel(models.modelFile.absolutePath, WHISPER_THREADS)
+            val secs = (System.currentTimeMillis() - started) / 1000.0
+            main.post {
+                if (err.isEmpty()) {
+                    showModelReady()
+                    log("Speech model loaded in ${"%.1f".format(secs)}s")
+                } else {
+                    modelText.text = "Speech model failed to load: $err"
+                    models.modelFile.delete()
+                    downloadButton.isEnabled = true
+                    downloadButton.visibility = View.VISIBLE
+                }
+            }
+        }.start()
+    }
+
+    private fun updateListenText(speaking: Boolean) {
+        listenText.text = when {
+            !micRunning -> ""
+            !NativeCore.isModelLoaded() -> "Mic on (speech model not ready yet)"
+            speaking -> "🎙️ Hearing speech…"
+            busyTranscribing.get() > 0 -> "⏳ Transcribing…"
+            else -> "👂 Listening…"
+        }
+    }
+
+    private fun transcribeAsync(phrase: FloatArray) {
+        busyTranscribing.incrementAndGet()
+        main.post { updateListenText(NativeCore.vadIsSpeaking()) }
+        val audioSecs = phrase.size / micRate.toDouble()
+        sttWorker.execute {
+            val started = System.currentTimeMillis()
+            val result = NativeCore.transcribe(phrase)
+            val took = (System.currentTimeMillis() - started) / 1000.0
+            busyTranscribing.decrementAndGet()
+            main.post {
+                updateListenText(NativeCore.vadIsSpeaking())
+                if (result.isEmpty()) return@post
+                val tab = result.indexOf('\t')
+                val lang = if (tab > 0) result.substring(0, tab) else "?"
+                val words = if (tab > 0) result.substring(tab + 1) else result
+                val line = when (lang) {
+                    "en" -> "🇺🇸 EN  $words"
+                    "es" -> "🇪🇸 ES  $words"
+                    else -> "⚠️ $words"
+                }
+                val timing = "    (${"%.1f".format(audioSecs)}s of speech, processed in ${"%.1f".format(took)}s)"
+                transcriptText.text = "$line\n$timing\n\n" + transcriptText.text
+            }
+        }
+    }
+
     // ---------- Beeps ----------
 
     /** Plays a beep in one ear and blocks until it finishes. Returns the device it played on. */
     private fun playBlocking(ear: Int): AudioDeviceInfo? {
-        val pcm = NativeCore.generateTone(if (ear == NativeCore.LEFT) 660 else 990, 700, sampleRate, ear)
+        val pcm = NativeCore.generateTone(if (ear == NativeCore.LEFT) 660 else 990, 700, playRate, ear)
         val track = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()
@@ -239,7 +369,7 @@ class MainActivity : Activity() {
             .setAudioFormat(
                 AudioFormat.Builder()
                     .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
+                    .setSampleRate(playRate)
                     .setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
                     .build()
             )
@@ -290,5 +420,6 @@ class MainActivity : Activity() {
 
     companion object {
         private const val REQ_MIC = 1
+        private const val WHISPER_THREADS = 4
     }
 }

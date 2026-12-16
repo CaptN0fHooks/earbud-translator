@@ -18,8 +18,8 @@ Real-time English ↔ Spanish translator for Android. You keep one earbud, hand 
 | Step | What | Status |
 |---|---|---|
 | 1 | Repo + build pipeline → installable APK | ✅ |
-| 2 | Ear test: mic on, beep LEFT then RIGHT, route check | ✅ built, needs on-phone check |
-| 3 | Whisper speech-to-text in Rust, auto language detection | ⏳ |
+| 2 | Ear test: mic on, beep LEFT then RIGHT, route check | ✅ passed on S26+ with AirPods 4 |
+| 3 | Whisper speech-to-text in Rust, auto English/Spanish detection | 🔧 built, needs on-phone check |
 | 4 | Offline translation (ML Kit) + voice playback per ear | ⏳ |
 | 5 | Settings (which ear = which language), polish, icon | ⏳ |
 
@@ -37,4 +37,5 @@ cd ../android && ./gradlew assembleDebug
 ## Notes
 
 - `android/app/debug.keystore` is a throwaway debug key with the standard public `android` passwords. It's committed so every build installs as an update. Swap it for a real release key before ever publishing to the Play Store.
+- The speech model (Whisper `ggml-base.bin`, ~148 MB) downloads once inside the app; after that, recognition runs fully offline.
 - The app records with the **phone's** mic on purpose: using the earbuds' mic forces Bluetooth into mono call mode, which breaks the left/right split.

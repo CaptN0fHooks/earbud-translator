@@ -17,4 +17,19 @@ object NativeCore {
 
     /** Mic level, 0.0..1.0. */
     @JvmStatic external fun rmsLevel(samples: ShortArray): Float
+
+    /** Loads the Whisper model. Returns "" on success, else an error message. */
+    @JvmStatic external fun loadModel(path: String, threads: Int): String
+
+    @JvmStatic external fun isModelLoaded(): Boolean
+
+    /** Feed 16 kHz mic audio. Returns a finished phrase when the speaker pauses, else null. */
+    @JvmStatic external fun vadPush(samples16k: ShortArray): FloatArray?
+
+    @JvmStatic external fun vadIsSpeaking(): Boolean
+
+    @JvmStatic external fun vadReset()
+
+    /** "en\ttext", "es\ttext", "" (nothing said) or "err\tmessage". */
+    @JvmStatic external fun transcribe(pcm16k: FloatArray): String
 }
